@@ -9,21 +9,24 @@ from bisect import bisect_right
 from threading import RLock
 from types import UnionType
 from typing import (
-    ClassVar, Generic, Iterator, Mapping, TypeVar, Union, get_args, get_origin,
-    get_type_hints,
+    TYPE_CHECKING, ClassVar, Generic, Iterator, Mapping, TypeVar, Union, get_args, get_origin,
+    get_type_hints, overload,
 )
 
-try:  # pragma: no cover - for Python <3.11
-    from typing import dataclass_transform
-except ImportError:  # pragma: no cover - fallback for old Python
-    try:
-        from typing_extensions import dataclass_transform
-    except ImportError:  # pragma: no cover - minimal stub
-        def dataclass_transform(*args, **kwargs):  # type: ignore[unused-argument]
-            def decorator(cls):
-                return cls
+if TYPE_CHECKING:
+    from typing_extensions import dataclass_transform
+else:
+    try:  # pragma: no cover - for Python <3.11
+        from typing import dataclass_transform
+    except ImportError:  # pragma: no cover - fallback for old Python
+        try:
+            from typing_extensions import dataclass_transform
+        except ImportError:  # pragma: no cover - minimal stub
+            def dataclass_transform(*args, **kwargs):  # type: ignore[unused-argument]
+                def decorator(cls):
+                    return cls
 
-            return decorator
+                return decorator
 
 
 from ._util import _dict_field
@@ -45,15 +48,57 @@ class Ref(Generic[T]):
     """Legacy annotation for a field whose value is a direct row reference."""
 
 
+class Field(Generic[T]):
+    """Declare a field with typed expression access on the class."""
+
+    @overload
+    def __init__(self) -> None: ...
+    @overload
+    def __init__(self, *, default: T) -> None: ...
+
+    def __init__(self, *, default: object = dataclasses.MISSING) -> None:
+        self.default = default
+        self._column: Column[T]
+
+    def __set_name__(self, owner: type, name: str) -> None:
+        self._column = Column(owner, name)
+
+    @overload
+    def __get__(self, instance: None, owner: type) -> Column[T]: ...
+    @overload
+    def __get__(self, instance: Model | Table, owner: type) -> T: ...
+
+    def __get__(self, instance: Model | Table | None, owner: type) -> Column[T] | T:
+        return self._column.__get__(instance, owner)
+
+    def __set__(self, instance: object, value: T) -> None:
+        instance.__dict__[self._column.name] = value
+
+
 def _declare_columns(cls: type) -> set[str]:
+    declared = {name: value for name, value in vars(cls).items() if isinstance(value, Field)}
+    if declared:
+        annotations = dict(vars(cls).get("__annotations__", {}))
+        resolved = (
+            get_type_hints(cls)
+            if any(isinstance(annotations.get(name), str) for name in declared)
+            else annotations
+        )
+        for name, descriptor in declared.items():
+            annotation = resolved.get(name)
+            if get_origin(annotation) is not Field:
+                raise TypeError(f"{cls.__name__}.{name} requires a Field[T] annotation")
+            annotations[name] = get_args(annotation)[0]
+            setattr(cls, name, field(default=descriptor.default))
+        cls.__annotations__ = annotations
     dataclass(eq=False, frozen=True)(cls)
     names = tuple(item.name for item in dataclasses.fields(cls))
     for name in names:
-        setattr(cls, name, Column(cls, name))
+        setattr(cls, name, declared.get(name) or Column(cls, name))
     return set(names)
 
 
-@dataclass_transform(frozen_default=True, eq_default=False)
+@dataclass_transform(frozen_default=True, eq_default=False, field_specifiers=(Field,))
 class Model:
     """An annotated record and expression namespace with no backing table."""
 
@@ -62,7 +107,7 @@ class Model:
         _declare_columns(cls)
 
 
-@dataclass_transform()
+@dataclass_transform(field_specifiers=(Field,))
 class Table:
     """Base class for tables whose stored rows support checked field assignment."""
 
@@ -442,4 +487,4 @@ def alias(table: type[Table]) -> type[Table]:
     return _Alias
 
 
-__all__ = ["Model", "Schema", "Table", "Ref", "alias"]
+__all__ = ["Field", "Model", "Schema", "Table", "Ref", "alias"]

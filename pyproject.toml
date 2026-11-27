@@ -38,3 +38,6 @@ include = ["relativity", "relativity.*"]
 [tool.setuptools]
 include-package-data = true
 zip-safe = false
+
+[tool.setuptools.package-data]
+relativity = ["py.typed"]

@@ -1,25 +1,32 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, Mapping, Set, get_type_hints
+from typing import TYPE_CHECKING, Any, Dict, Generic, Mapping, Set, TypeVar, get_type_hints, overload
+
+if TYPE_CHECKING:
+    from .schema import Model, Table
 
 
-class Expr:
-    def __and__(self, other: "Expr") -> "Expr":
+T = TypeVar("T")
+U = TypeVar("U")
+
+
+class Expr(Generic[T]):
+    def __and__(self: Expr[bool], other: Expr[bool]) -> And:
         return And(self, other)
 
-    def __or__(self, other: "Expr") -> "Expr":
+    def __or__(self: Expr[bool], other: Expr[bool]) -> Or:
         return Or(self, other)
 
-    def __invert__(self) -> "Expr":
+    def __invert__(self: Expr[bool]) -> Not:
         return Not(self)
 
-    def eval(self, env: Dict[type[object], object]) -> Any:  # pragma: no cover - abstract
+    def eval(self, env: Dict[type[object], object]) -> T:  # pragma: no cover - abstract
         raise NotImplementedError
 
 
 @dataclass(frozen=True)
-class Column(Expr):
+class Column(Expr[T]):
     table: type
     name: str
 
@@ -28,7 +35,12 @@ class Column(Expr):
         owner = getattr(self.table, "__table__", self.table)
         return get_type_hints(owner)[self.name]
 
-    def __get__(self, inst: object | None, owner: type) -> object:
+    @overload
+    def __get__(self, inst: None, owner: type) -> Column[T]: ...
+    @overload
+    def __get__(self, inst: Model | Table, owner: type) -> T: ...
+
+    def __get__(self, inst: object | None, owner: type) -> Column[T] | T:
         if inst is None:
             return self
         return inst.__dict__[self.name]
@@ -36,23 +48,23 @@ class Column(Expr):
     def __eq__(self, other: object) -> "Eq":  # type: ignore[override]
         return Eq(self, other)
 
-    def __lt__(self, other: object) -> "InRange":  # type: ignore[override]
+    def __lt__(self, other: T | Column[T]) -> InRange:
         return InRange(self, None, False, other, False)
 
-    def __le__(self, other: object) -> "InRange":  # type: ignore[override]
+    def __le__(self, other: T | Column[T]) -> InRange:
         return InRange(self, None, False, other, True)
 
-    def __gt__(self, other: object) -> "InRange":  # type: ignore[override]
+    def __gt__(self, other: T | Column[T]) -> InRange:
         return InRange(self, other, False, None, False)
 
-    def __ge__(self, other: object) -> "InRange":  # type: ignore[override]
+    def __ge__(self, other: T | Column[T]) -> InRange:
         return InRange(self, other, True, None, False)
 
-    def follow(self, column: Column) -> Follow:
+    def follow(self, column: Column[U]) -> Follow[U]:
         """Read a field from the row referenced by this column."""
         return Follow(self, column)
 
-    def eval(self, env: Dict[type[object], object]) -> Any:  # pragma: no cover - trivial
+    def eval(self, env: Dict[type[object], object]) -> T:  # pragma: no cover - trivial
         return _read_field(env, env[self.table], self.name)
 
 
@@ -69,14 +81,14 @@ def _read_field(env: Dict[type[object], object], row: object, name: str) -> Any:
 
 
 @dataclass(frozen=True)
-class Follow(Expr):
+class Follow(Expr[T | None]):
     reference: Column
-    column: Column
+    column: Column[T]
 
     def __eq__(self, other: object) -> Eq:  # type: ignore[override]
         return Eq(self, other)
 
-    def eval(self, env: Dict[type[object], object]) -> Any:
+    def eval(self, env: Dict[type[object], object]) -> T | None:
         row = self.reference.eval(env)
         if row is None:
             return None
@@ -84,7 +96,7 @@ class Follow(Expr):
 
 
 @dataclass(frozen=True, init=False)
-class Tuple(Expr):
+class Tuple(Expr[tuple[object, ...]]):
     exprs: tuple[Expr, ...]
 
     def __init__(self, *exprs: Expr):
@@ -150,7 +162,7 @@ def _tables_in_expr(expr: object, *, allow_follow: bool = False) -> Set[type["Ta
 
 
 @dataclass(frozen=True)
-class Eq(Expr):
+class Eq(Expr[bool]):
     left: object
     right: object
 
@@ -159,7 +171,7 @@ class Eq(Expr):
 
 
 @dataclass(frozen=True)
-class InRange(Expr):
+class InRange(Expr[bool]):
     col: Expr
     lo: object | None
     lo_inc: bool
@@ -192,26 +204,26 @@ class InRange(Expr):
 
 
 @dataclass(frozen=True)
-class And(Expr):
-    left: Expr
-    right: Expr
+class And(Expr[bool]):
+    left: Expr[bool]
+    right: Expr[bool]
 
     def eval(self, env: Dict[type[object], object]) -> bool:
         return self.left.eval(env) and self.right.eval(env)
 
 
 @dataclass(frozen=True)
-class Or(Expr):
-    left: Expr
-    right: Expr
+class Or(Expr[bool]):
+    left: Expr[bool]
+    right: Expr[bool]
 
     def eval(self, env: Dict[type[object], object]) -> bool:
         return self.left.eval(env) or self.right.eval(env)
 
 
 @dataclass(frozen=True)
-class Not(Expr):
-    expr: Expr
+class Not(Expr[bool]):
+    expr: Expr[bool]
 
     def eval(self, env: Dict[type[object], object]) -> bool:
         return not self.expr.eval(env)

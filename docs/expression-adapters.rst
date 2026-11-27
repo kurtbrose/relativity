@@ -44,6 +44,22 @@ look up a mapped attribute. A solver evaluator can read a bound input or
 return a native decision variable. The field itself carries no choice of
 execution engine.
 
+Declare a field as ``Field[T]`` when a type checker needs to distinguish
+class access from instance access::
+
+    from datetime import datetime
+
+    from relativity.schema import Field, Model
+
+    class LogRecord(Model):
+        timestamp: Field[datetime] = Field()
+        request_id: Field[str] = Field(default="unknown")
+
+``LogRecord.timestamp`` is a ``Column[datetime]``. On an instance,
+``record.timestamp`` is a ``datetime``. A timestamp ordering comparison
+requires a datetime operand or another timestamp column and produces a
+boolean expression. Python equality accepts a broad operand type.
+
 ``Evaluator`` lets an adapter register handlers for the node types it
 supports. It passes the execution context through to handlers. A handler
 chooses which children to evaluate, which context to give them, and whether

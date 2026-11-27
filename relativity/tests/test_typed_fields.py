@@ -1,0 +1,35 @@
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING
+
+from relativity.schema import Column, Field, InRange, Model
+from relativity.schema.cloud_logging import render_filter
+
+if TYPE_CHECKING:
+    from typing_extensions import assert_type
+
+
+class SearchRecord(Model):
+    timestamp: Field[datetime] = Field()
+    request_id: Field[str] = Field(default="unknown")
+
+
+def test_typed_fields_share_the_existing_expression_nodes() -> None:
+    start = datetime(2026, 11, 27, tzinfo=timezone.utc)
+    record = SearchRecord(timestamp=start)
+    predicate = SearchRecord.timestamp >= start
+
+    if TYPE_CHECKING:
+        assert_type(SearchRecord.timestamp, Column[datetime])
+        assert_type(record.timestamp, datetime)
+        assert_type(record.request_id, str)
+        assert_type(predicate, InRange)
+        assert_type(predicate.eval({SearchRecord: record}), bool)
+        SearchRecord.timestamp >= "yesterday"  # type: ignore[operator]
+        SearchRecord(timestamp="yesterday")  # type: ignore[arg-type]
+
+    assert SearchRecord.timestamp.value_type is datetime
+    assert record.request_id == "unknown"
+    assert predicate.eval({SearchRecord: record})
+    assert render_filter(predicate, {SearchRecord.timestamp: "timestamp"}) == (
+        'timestamp >= "2026-11-27T00:00:00Z"'
+    )

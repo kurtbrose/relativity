@@ -2,14 +2,14 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from relativity.schema import Model
+from relativity.schema import Field, Model
 from relativity.schema.cloud_logging import render_filter
 
 
 def test_one_log_predicate_filters_native_rows_and_renders_for_cloud_logging():
     class RequestLog(Model):
-        timestamp: datetime
-        request_id: str
+        timestamp: Field[datetime] = Field()
+        request_id: Field[str] = Field()
 
     start = datetime(2026, 11, 26, 12, tzinfo=timezone(timedelta(hours=-8)))
     end = start + timedelta(minutes=15)

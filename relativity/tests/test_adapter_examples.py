@@ -6,7 +6,7 @@ from functools import cached_property
 
 import pytest
 
-from relativity.schema import And, Column, Eq, Evaluator, Expr, InRange, Model, Not, Or, Schema
+from relativity.schema import And, Column, Eq, Evaluator, Expr, Field, InRange, Model, Not, Or, Schema
 
 
 def test_permission_adapter_preserves_lazy_loading_and_denial_order():
@@ -88,18 +88,18 @@ def test_booking_adapter_binds_known_fields_and_solves_unknowns():
     cp = pytest.importorskip("ortools.sat.python.cp_model")
 
     class Slot(Model):
-        start: int
-        end: int
+        start: Field[int] = Field()
+        end: Field[int] = Field()
 
     class Window(Model):
-        start: int
-        end: int
-        duration: int
+        start: Field[int] = Field()
+        end: Field[int] = Field()
+        duration: Field[int] = Field()
 
     @dataclass(frozen=True)
-    class Sum(Expr):
-        left: Column
-        right: Column
+    class Sum(Expr[int]):
+        left: Column[int]
+        right: Column[int]
 
         def eval(self, env):
             return self.left.eval(env) + self.right.eval(env)
