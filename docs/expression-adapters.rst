@@ -13,10 +13,10 @@ Four examples
   Python evaluates it over native records. A Cloud Logging evaluator renders
   the same tree using explicitly mapped field paths.
 * **Booking.** A window and duration are inputs. Start and end are unknown
-  integer hours. The test adds a small sum expression and lowers it to CP-SAT
-  along with Relativity comparisons and conjunctions. Python enumeration
-  verifies that the same predicate yields the same earliest feasible booking
-  and recognizes an infeasible window.
+  UTC datetimes. Shared arithmetic nodes represent adding a duration to a
+  timestamp and subtracting two timestamps. The CP-SAT adapter lowers them
+  to whole-second integer arithmetic. Python evaluates the same predicate
+  with native datetime and duration values.
 * **Authorization.** A model-field test composes with a custom role check.
   The authorization evaluator short-circuits and shares a lazy role lookup
   across branches. A denial retains the last attempted branch's reason.
@@ -76,9 +76,9 @@ All four paths reuse the expression nodes and operator definitions.
 The model layer also supplies the class-field versus instance-value
 descriptor behavior. The authorization example declares one domain-specific
 role node and keeps its exception and lookup semantics in its evaluator.
-The booking example declares one domain-specific sum node and keeps variable
-binding, constraint lowering, optimization, and result decoding in its
-adapter. The SQLAlchemy example reflects field metadata and reuses the
+The booking example uses shared datetime and duration operators and keeps
+variable binding, constraint lowering, optimization, and result decoding in
+its adapter. The SQLAlchemy example reflects field metadata and reuses the
 ORM's existing query and object lifecycle.
 
 The shared dispatcher is 36 physical lines. Moving the existing Cloud
@@ -90,7 +90,7 @@ methods, and expression containers those adapters would otherwise need.
 
 The current SQL mirror handles scalar fields and basic predicates, and leaves
 database null and collation semantics to SQL. The CP-SAT adapter is a tested
-example with integer hours. The logging adapter renders filters for present
+example with whole-second UTC values. The logging adapter renders filters for present
 scalar fields and can be exercised without calling Cloud Logging. Subtree
 delegation is explicit, which lets the caller preserve evaluation order and
 keeps backend selection out of model declarations.

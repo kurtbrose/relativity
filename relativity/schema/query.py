@@ -4,10 +4,13 @@ from dataclasses import dataclass
 from bisect import bisect_left, bisect_right
 from typing import Any, Iterable, Iterator, Sequence, cast
 
-from .expr import Expr, Eq, Follow, InRange, Tuple, _value
+from .expr import Add, Expr, Eq, Follow, InRange, Subtract, Tuple, _value
 from .index import OrderedIndex, index_key
 if True:  # pragma: no cover - for type checking without runtime import
     from .schema import Schema, Table  # type: ignore
+
+
+_ROW_DEPENDENT = (Add, Subtract, Follow)
 
 
 @dataclass(frozen=True)
@@ -98,7 +101,9 @@ def _normalize(preds: Sequence[Expr]) -> list[Expr]:
     others: list[Expr] = []
     for p in preds:
         np = _norm_one(p)
-        if isinstance(np, InRange):
+        if isinstance(np, InRange) and not isinstance(np.lo, _ROW_DEPENDENT) and not isinstance(
+            np.hi, _ROW_DEPENDENT
+        ):
             col = np.col
             existing = ranges.get(col)
             if existing:
@@ -153,7 +158,7 @@ class Planner:
                 for pred in preds:
                     if isinstance(pred, Eq):
                         for expr, other in ((pred.left, pred.right), (pred.right, pred.left)):
-                            if expr is sub and not isinstance(other, Follow):
+                            if expr is sub and not isinstance(other, _ROW_DEPENDENT):
                                 keys.append(other)
                                 used.append(pred)
                                 match = True
@@ -173,7 +178,7 @@ class Planner:
         for pred in list(preds):
             if isinstance(pred, Eq):
                 for expr, other in ((pred.left, pred.right), (pred.right, pred.left)):
-                    if isinstance(other, Follow):
+                    if isinstance(other, _ROW_DEPENDENT):
                         continue
                     idx = self.s._indices.get(expr)
                     if idx and self._same_base(idx.table, base):
@@ -214,6 +219,8 @@ class Planner:
             return None
 
         if isinstance(pred, InRange):
+            if isinstance(pred.lo, _ROW_DEPENDENT) or isinstance(pred.hi, _ROW_DEPENDENT):
+                return None
             idx = ordered_idx(pred.col)
             if idx:
                 if idx.where is not None:

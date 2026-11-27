@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Dict, Generic, Mapping, Set, TypeVar, get_type_hints, overload
 
 if TYPE_CHECKING:
@@ -25,8 +26,45 @@ class Expr(Generic[T]):
         raise NotImplementedError
 
 
+class _Scalar(Expr[T]):
+    def __eq__(self, other: object) -> "Eq":  # type: ignore[override]
+        return Eq(self, other)
+
+    def __lt__(self, other: T | Expr[T]) -> InRange:
+        return InRange(self, None, False, other, False)
+
+    def __le__(self, other: T | Expr[T]) -> InRange:
+        return InRange(self, None, False, other, True)
+
+    def __gt__(self, other: T | Expr[T]) -> InRange:
+        return InRange(self, other, False, None, False)
+
+    def __ge__(self, other: T | Expr[T]) -> InRange:
+        return InRange(self, other, True, None, False)
+
+    @overload
+    def __add__(self: _Scalar[datetime], other: timedelta | Expr[timedelta]) -> Add[datetime]: ...
+    @overload
+    def __add__(self: _Scalar[timedelta], other: datetime | Expr[datetime]) -> Add[datetime]: ...
+    @overload
+    def __add__(self: _Scalar[timedelta], other: timedelta | Expr[timedelta]) -> Add[timedelta]: ...
+
+    def __add__(self, other: object) -> Add[Any]:
+        return Add(self, other)
+
+    @overload
+    def __sub__(self: _Scalar[datetime], other: datetime | Expr[datetime]) -> Subtract[timedelta]: ...
+    @overload
+    def __sub__(self: _Scalar[datetime], other: timedelta | Expr[timedelta]) -> Subtract[datetime]: ...
+    @overload
+    def __sub__(self: _Scalar[timedelta], other: timedelta | Expr[timedelta]) -> Subtract[timedelta]: ...
+
+    def __sub__(self, other: object) -> Subtract[Any]:
+        return Subtract(self, other)
+
+
 @dataclass(frozen=True)
-class Column(Expr[T]):
+class Column(_Scalar[T]):
     table: type
     name: str
 
@@ -45,20 +83,8 @@ class Column(Expr[T]):
             return self
         return inst.__dict__[self.name]
 
-    def __eq__(self, other: object) -> "Eq":  # type: ignore[override]
+    def __eq__(self, other: object) -> Eq:  # type: ignore[override]
         return Eq(self, other)
-
-    def __lt__(self, other: T | Column[T]) -> InRange:
-        return InRange(self, None, False, other, False)
-
-    def __le__(self, other: T | Column[T]) -> InRange:
-        return InRange(self, None, False, other, True)
-
-    def __gt__(self, other: T | Column[T]) -> InRange:
-        return InRange(self, other, False, None, False)
-
-    def __ge__(self, other: T | Column[T]) -> InRange:
-        return InRange(self, other, True, None, False)
 
     def follow(self, column: Column[U]) -> Follow[U]:
         """Read a field from the row referenced by this column."""
@@ -121,12 +147,29 @@ class Tuple(Expr[tuple[object, ...]]):
         return tuple(expr.eval(env) for expr in self.exprs)
 
 
-def _value(val: object, env: Dict[type[object], object]) -> object:
+def _value(val: object, env: Dict[type[object], object]) -> Any:
     if isinstance(val, Expr):
         return val.eval(env)
     if isinstance(val, type) and val in env:
         return env[val]
     return val
+
+
+@dataclass(frozen=True, eq=False)
+class _Arithmetic(_Scalar[T]):
+    left: object
+    right: object
+    __hash__ = object.__hash__
+
+
+class Add(_Arithmetic[T]):
+    def eval(self, env: Dict[type[object], object]) -> T:
+        return _value(self.left, env) + _value(self.right, env)
+
+
+class Subtract(_Arithmetic[T]):
+    def eval(self, env: Dict[type[object], object]) -> T:
+        return _value(self.left, env) - _value(self.right, env)
 
 
 def _tables_in_expr(expr: object, *, allow_follow: bool = False) -> Set[type["Table"]]:
@@ -141,7 +184,7 @@ def _tables_in_expr(expr: object, *, allow_follow: bool = False) -> Set[type["Ta
         for sub in expr.exprs:
             tables |= _tables_in_expr(sub, allow_follow=allow_follow)
         return tables
-    if isinstance(expr, Eq):
+    if isinstance(expr, (Eq, _Arithmetic)):
         return _tables_in_expr(expr.left, allow_follow=allow_follow) | _tables_in_expr(
             expr.right, allow_follow=allow_follow
         )
@@ -232,6 +275,8 @@ class Not(Expr[bool]):
 __all__ = [
     "Expr",
     "Column",
+    "Add",
+    "Subtract",
     "Tuple",
     "_value",
     "_tables_in_expr",
