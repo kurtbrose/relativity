@@ -6,14 +6,17 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from itertools import product
 from math import prod
-from typing import Any, Generic, Iterator, Mapping, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Generic, Iterator, Mapping, TypeVar, cast
 
-from .expr import Column, Expr
+from .expr import Column
+
+if TYPE_CHECKING:
+    from .query import Query, Result
 
 Scalar = int | datetime | timedelta
 T = TypeVar("T", bound=Scalar)
-Value = TypeVar("Value")
-Objective = Expr[int] | Expr[datetime] | Expr[timedelta]
+_Assignment = dict[Column[Any], Scalar]
+_Inputs = Mapping[type, object]
 
 
 @dataclass(frozen=True)
@@ -59,40 +62,6 @@ class Domain(Generic[T]):
             yield cast(T, cast(Any, lower) + index * step)
 
 
-@dataclass(frozen=True)
-class Solution:
-    _values: Mapping[Column[Any], object]
-
-    def value(self, column: Column[Value]) -> Value:
-        """Read a selected column in its declared Python type."""
-        return cast(Value, self._values[column])
-
-
-@dataclass(frozen=True)
-class SolveRequest:
-    inputs: Mapping[type, object]
-    unknowns: Mapping[Column[Any], Domain[Any]]
-    where: Expr[bool]
-    select: tuple[Column[Any], ...]
-    minimize: Objective | None = None
-
-    def __post_init__(self) -> None:
-        for column, domain in self.unknowns.items():
-            if column.value_type is not type(domain.lower):
-                raise TypeError(f"domain type does not match {column.name}")
-        for column in self.select:
-            if column not in self.unknowns and column.table not in self.inputs:
-                raise ValueError(f"selected column is unbound: {column.name}")
-
-    def _project(self, assignment: Mapping[Column[Any], object]) -> Solution:
-        return Solution({
-            column: assignment[column] if column in assignment else getattr(
-                self.inputs[column.table], column.name
-            )
-            for column in self.select
-        })
-
-
 class _AssignedRow:
     def __init__(self, source: object, fields: Mapping[str, Scalar]) -> None:
         self.__source = source
@@ -104,26 +73,34 @@ class _AssignedRow:
         return getattr(self.__source, name)
 
 
-def solve_python(request: SolveRequest, *, max_candidates: int = 100_000) -> Solution | None:
-    """Enumerate a small finite request using native expression evaluation."""
+def _bind(inputs: _Inputs, assignment: _Assignment) -> dict[type, object]:
+    grouped: dict[type, dict[str, Scalar]] = {}
+    for column, value in assignment.items():
+        grouped.setdefault(column.table, {})[column.name] = value
+    env = dict(inputs)
+    for table, fields in grouped.items():
+        env[table] = _AssignedRow(env.get(table), fields)
+    return env
+
+
+def solve_python(request: Query, *, max_candidates: int = 100_000) -> list[Result]:
+    """Enumerate small finite domains using native expression evaluation."""
     domains = request.unknowns
-    if prod(domain.size() for domain in domains.values()) > max_candidates:
+    if len(request.inputs) * prod(domain.size() for domain in domains.values()) > max_candidates:
         raise ValueError("solve request is too large for Python enumeration")
 
-    best: dict[Column[Any], Scalar] | None = None
-    best_score: Any = None
-    for values in product(*(domain.values() for domain in domains.values())):
-        assignment = dict(zip(domains, values))
-        grouped: dict[type, dict[str, Scalar]] = {}
-        for column, value in assignment.items():
-            grouped.setdefault(column.table, {})[column.name] = value
-        env = dict(request.inputs)
-        for table, fields in grouped.items():
-            env[table] = _AssignedRow(env.get(table), fields)
-        if request.where.eval(env):
-            if request.minimize is None:
-                return request._project(assignment)
-            score = request.minimize.eval(env)
-            if best is None or score < best_score:
-                best, best_score = assignment, score
-    return None if best is None else request._project(best)
+    def solve_row(inputs: _Inputs) -> _Assignment | None:
+        best: _Assignment | None = None
+        best_rank: tuple[Any, ...] = ()
+        for values in product(*(domain.values() for domain in domains.values())):
+            assignment = dict(zip(domains, values))
+            env = _bind(inputs, assignment)
+            if all(predicate.eval(env) for predicate in request._predicates):
+                if not request._ordering:
+                    return assignment
+                rank = request._rank(env)
+                if best is None or request._compare(rank, best_rank) < 0:
+                    best, best_rank = assignment, rank
+        return best
+
+    return request._execute(solve_row)

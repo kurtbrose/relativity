@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any, Dict, Generic, Mapping, Set, TypeVar, get_type_hints, overload
+from typing import TYPE_CHECKING, Any, Dict, Generic, Iterator, Mapping, Set, TypeVar, get_type_hints, overload
 
 if TYPE_CHECKING:
     from .schema import Model, Table
@@ -22,8 +22,20 @@ class Expr(Generic[T]):
     def __invert__(self: Expr[bool]) -> Not:
         return Not(self)
 
+    def asc(self) -> Order[T]:
+        return Order(self)
+
+    def desc(self) -> Order[T]:
+        return Order(self, descending=True)
+
     def eval(self, env: Dict[type[object], object]) -> T:  # pragma: no cover - abstract
         raise NotImplementedError
+
+
+@dataclass(frozen=True)
+class Order(Generic[T]):
+    expr: Expr[T]
+    descending: bool = False
 
 
 class _Scalar(Expr[T]):
@@ -155,6 +167,19 @@ def _value(val: object, env: Dict[type[object], object]) -> Any:
     return val
 
 
+def _columns_in(value: object) -> Iterator[Column[Any]]:
+    if isinstance(value, Column):
+        yield value
+    elif isinstance(value, Expr):
+        if not is_dataclass(value):
+            raise TypeError(f"cannot inspect dependencies of {type(value).__name__}")
+        for item in fields(value):
+            yield from _columns_in(getattr(value, item.name))
+    elif isinstance(value, tuple):
+        for item in value:
+            yield from _columns_in(item)
+
+
 @dataclass(frozen=True, eq=False)
 class _Arithmetic(_Scalar[T]):
     left: object
@@ -274,6 +299,7 @@ class Not(Expr[bool]):
 
 __all__ = [
     "Expr",
+    "Order",
     "Column",
     "Add",
     "Subtract",

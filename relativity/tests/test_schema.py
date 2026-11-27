@@ -83,11 +83,11 @@ def test_all_filter_and_alias():
         schema.add(s)
 
     sib = alias(Student)
-    pairs = list(schema.all(Student, sib).filter(Student.parent == sib.parent))
+    pairs = list(schema.all(Student, sib).where(Student.parent == sib.parent))
     assert (a, c) in pairs and (c, a) in pairs
     assert all(len(pair) == 2 for pair in pairs)
 
-    assert list(schema.all(Student).filter(Student.parent == "p1")) == [a, c]
+    assert list(schema.all(Student).where(Student.parent == "p1")) == [a, c]
 
 
 def test_assignment_updates_the_live_row_and_index():
@@ -103,7 +103,7 @@ def test_assignment_updates_the_live_row_and_index():
     s.name = "b"
     assert s.name == "b"
     assert list(schema.all(Student)) == [s]
-    assert list(schema.all(Student).filter(Student.name == "b")) == [s]
+    assert list(schema.all(Student).where(Student.name == "b")) == [s]
 
 
 def test_assignment_respects_unique_index():

@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
-from relativity.schema import Add, Column, Field, InRange, Model, Subtract
+from relativity.schema import Add, Column, Field, InRange, Model, Order, Subtract
 from relativity.schema.cloud_logging import render_filter
 
 if TYPE_CHECKING:
@@ -23,6 +23,7 @@ def test_typed_fields_share_the_existing_expression_nodes() -> None:
         assert_type(record.timestamp, datetime)
         assert_type(record.request_id, str)
         assert_type(predicate, InRange)
+        assert_type(SearchRecord.timestamp.asc(), Order[datetime])
         assert_type(predicate.eval({SearchRecord: record}), bool)
         SearchRecord.timestamp >= "yesterday"  # type: ignore[operator]
         SearchRecord(timestamp="yesterday")  # type: ignore[arg-type]

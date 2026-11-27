@@ -29,7 +29,7 @@ def test_foreign_keys_and_reverse_lookup():
     assert list(students.data[alice]) == [enr]
 
     res = list(
-        schema.all(Student, Course, Enrollment).filter(
+        schema.all(Student, Course, Enrollment).where(
             Student.name == "alice",
             Student == Enrollment.student,
             Course == Enrollment.course,
@@ -42,7 +42,7 @@ def test_foreign_keys_and_reverse_lookup():
     assert enr.student.name == "Alice"
 
     res = list(
-        schema.all(Student, Course, Enrollment).filter(
+        schema.all(Student, Course, Enrollment).where(
             Student.name == "Alice",
             Student == Enrollment.student,
             Course == Enrollment.course,

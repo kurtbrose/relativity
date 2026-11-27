@@ -1,9 +1,9 @@
 from .schema import Field, Model, Schema, Table, Ref, alias
-from .expr import Add, Subtract, Expr, Column, Tuple, Eq, InRange, And, Or, Not
+from .expr import Add, Subtract, Expr, Column, Tuple, Eq, InRange, And, Or, Not, Order
 from .evaluator import Evaluator
 from .index import Index, OrderedIndex
-from .query import RowStream
-from .solve import Domain, Solution, SolveRequest, solve_python
+from .query import Query, Result
+from .solve import Domain, solve_python
 
 __all__ = [
     "Model",
@@ -13,6 +13,7 @@ __all__ = [
     "Ref",
     "alias",
     "Expr",
+    "Order",
     "Evaluator",
     "Column",
     "Add",
@@ -25,9 +26,8 @@ __all__ = [
     "Not",
     "Index",
     "OrderedIndex",
-    "RowStream",
+    "Query",
     "Domain",
-    "Solution",
-    "SolveRequest",
+    "Result",
     "solve_python",
 ]

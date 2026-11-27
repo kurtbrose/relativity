@@ -294,11 +294,11 @@ class Schema:
                     del idx.data[key]
         del self._tables[type(row)][row]
 
-    def all(self, *tables: type[Table]) -> "RowStream":
+    def all(self, *tables: type[Table]) -> "Query[object]":
         if not tables:
             raise TypeError("Schema.all() requires at least one table")
-        from .query import RowStream  # import here to avoid circular
-        return RowStream(self, tables)
+        from .query import Query  # import here to avoid circular
+        return Query(_schema=self, _tables=tables)
 
     @_locked
     def index(self, *exprs: Expr, unique: bool = False, where: Expr | None = None) -> Index:

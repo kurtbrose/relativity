@@ -21,21 +21,21 @@ def test_bulk_update_preserves_live_rows_and_updates_indexes():
     with pytest.raises(KeyError, match="non-unique"):
         first.name = "b"
     assert first.name == "a"
-    assert list(schema.all(Item).filter(Item.name == "a")) == [first]
+    assert list(schema.all(Item).where(Item.name == "a")) == [first]
 
     first.name = "c"
     assert schema.get(ref) is first
-    assert list(schema.all(Item).filter(Item.name == "a")) == []
-    assert list(schema.all(Item).filter(Item.name == "c")) == [first]
+    assert list(schema.all(Item).where(Item.name == "a")) == []
+    assert list(schema.all(Item).where(Item.name == "c")) == [first]
 
     first.name = "a"
 
     assert schema.update({first: {"name": "b"}, second: {"name": "a"}}) == 2
     assert schema.get(ref) is first
-    assert list(schema.all(Item).filter(Item.name == "b")) == [first]
-    assert schema.all(Item).filter(Item.active == False).update(active=True) == 2
+    assert list(schema.all(Item).where(Item.name == "b")) == [first]
+    assert schema.all(Item).where(Item.active == False).update(active=True) == 2
     assert first.active and second.active
-    assert list(schema.all(Item).filter(Item.active == False)) == []
+    assert list(schema.all(Item).where(Item.active == False)) == []
     schema.verify()
 
 
@@ -87,7 +87,7 @@ def test_transaction_stages_edits_and_swaps_unique_values():
         assert (first.name, second.name) == ("a", "b")
 
     assert (first.name, second.name) == ("b", "a")
-    assert list(schema.all(Item).filter(Item.name == "b")) == [first]
+    assert list(schema.all(Item).where(Item.name == "b")) == [first]
     with pytest.raises(RuntimeError, match="transaction is closed"):
         editor.name = "c"
 
@@ -131,10 +131,10 @@ def test_transaction_checks_reciprocal_partners_before_editing_live_rows():
         assert first.partner is second.partner is None
     assert first.partner is second
     assert second.partner is first
-    assert list(schema.all(Person).filter(partner_rule)) == [first, second, third]
-    assert list(schema.all(Person).filter(points_back)) == [first, second]
+    assert list(schema.all(Person).where(partner_rule)) == [first, second, third]
+    assert list(schema.all(Person).where(points_back)) == [first, second]
     same_partner = Person.partner == Person.partner.follow(Person.partner)
-    assert list(schema.all(Person).filter(same_partner)) == [third]
+    assert list(schema.all(Person).where(same_partner)) == [third]
 
     with pytest.raises(ValueError, match="partners must point to each other"):
         with schema.transaction() as tr:

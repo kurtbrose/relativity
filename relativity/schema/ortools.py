@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Mapping, cast
+from typing import Any, Mapping, Sequence, cast
 
 from ortools.sat.python import cp_model
 
 from .evaluator import Evaluator
-from .expr import Add, And, Column, Eq, Expr, InRange, Subtract
-from .solve import Domain, Objective, Scalar, Solution, SolveRequest, T
+from .expr import Add, And, Column, Eq, Expr, InRange, Order, Subtract
+from .query import Query, Result
+from .solve import Domain, Scalar, T, _Assignment
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _SECOND = timedelta(seconds=1)
@@ -37,7 +38,7 @@ def _encode(value: Scalar) -> int:
     raise TypeError(f"unsupported CP-SAT scalar: {type(value).__name__}")
 
 
-class CpSatProblem:
+class _CpSatProblem:
     """Bind concrete records and choose values for explicitly declared columns.
 
     Supports linear arithmetic, equality, ranges, and conjunctions. Temporal
@@ -78,18 +79,21 @@ class CpSatProblem:
         for constraint in constraints:
             self._model.add(constraint)
 
-    def minimize(self, expression: Objective) -> None:
-        """Minimize an expression in its native units."""
-        self._model.minimize(self._lower(expression).value)
-
-    def solve(self) -> Solution | None:
-        """Return a solution with any requested optimum, or None if infeasible."""
+    def solve(self, ordering: Sequence[Order[Any]] = ()) -> Result | None:
+        """Optimize each ordering term while fixing all preceding optima."""
         solver = cp_model.CpSolver()
-        status = solver.solve(self._model)
-        if status == cp_model.INFEASIBLE:
-            return None
-        if status != cp_model.OPTIMAL:
-            raise RuntimeError(f"CP-SAT did not solve the problem: {solver.status_name(status)}")
+        objectives = [(self._lower(order.expr).value, order.descending) for order in ordering]
+        for index, (expression, descending) in enumerate(objectives or [(None, False)]):
+            if expression is not None:
+                optimize = self._model.maximize if descending else self._model.minimize
+                optimize(expression)
+            status = solver.solve(self._model)
+            if status == cp_model.INFEASIBLE:
+                return None
+            if status != cp_model.OPTIMAL:
+                raise RuntimeError(f"CP-SAT did not solve the problem: {solver.status_name(status)}")
+            if expression is not None and index + 1 < len(objectives):
+                self._model.add(expression == solver.value(expression))
         values: dict[Column[Any], Scalar] = {}
         for column, variable in self._variables.items():
             value = solver.value(variable)
@@ -100,7 +104,7 @@ class CpSatProblem:
                 values[column] = value * _SECOND
             else:
                 values[column] = value
-        return Solution(values)
+        return Result(values)
 
     def _lower(self, value: object) -> _Term:
         if isinstance(value, Expr):
@@ -111,26 +115,29 @@ class CpSatProblem:
         return _Term(_encode(cast(Scalar, value)), cast(type[Scalar], kind))
 
 
-def solve(request: SolveRequest) -> Solution | None:
-    """Run a solve request with CP-SAT and return only the requested columns."""
-    problem = CpSatProblem(inputs=request.inputs)
-    for column, domain in request.unknowns.items():
-        problem.variable(column, domain.lower, domain.upper, step=domain.step)
-    problem.require(request.where)
-    if request.minimize is not None:
-        problem.minimize(request.minimize)
-    result = problem.solve()
-    if result is None:
-        return None
-    return request._project({column: result.value(column) for column in request.unknowns})
+def solve(request: Query) -> list[Result]:
+    """Run a query with CP-SAT and apply its shared ordering and grouping."""
+    ordering = tuple(order for order in request._ordering if request._varies(order.expr))
+
+    def solve_row(inputs: Mapping[type, object]) -> _Assignment | None:
+        problem = _CpSatProblem(inputs=inputs)
+        for column, domain in request.unknowns.items():
+            problem.variable(column, domain.lower, domain.upper, step=domain.step)
+        problem.require(*request._predicates)
+        result = problem.solve(ordering)
+        if result is None:
+            return None
+        return {column: result.value(column) for column in request.unknowns}
+
+    return request._execute(solve_row)
 
 
-_scalars = Evaluator[CpSatProblem]()
-_predicates = Evaluator[CpSatProblem]()
+_scalars = Evaluator[_CpSatProblem]()
+_predicates = Evaluator[_CpSatProblem]()
 
 
 @_scalars.handles(Column)
-def _column(node: Column[Any], problem: CpSatProblem) -> _Term:
+def _column(node: Column[Any], problem: _CpSatProblem) -> _Term:
     if node in problem._variables:
         return _Term(problem._variables[node], cast(type[Scalar], node.value_type))
     if node.table in problem._inputs:
@@ -155,7 +162,7 @@ _SUBTRACTION = {
 }
 
 
-def _arithmetic(node: Add[Any] | Subtract[Any], problem: CpSatProblem) -> _Term:
+def _arithmetic(node: Add[Any] | Subtract[Any], problem: _CpSatProblem) -> _Term:
     left, right = problem._lower(node.left), problem._lower(node.right)
     add = isinstance(node, Add)
     result = (_ADDITION if add else _SUBTRACTION).get((left.kind, right.kind))
@@ -169,7 +176,7 @@ _scalars.handles(Add)(_arithmetic)
 _scalars.handles(Subtract)(_arithmetic)
 
 
-def _matching_bound(term: _Term, value: object, problem: CpSatProblem) -> int | cp_model.LinearExpr:
+def _matching_bound(term: _Term, value: object, problem: _CpSatProblem) -> int | cp_model.LinearExpr:
     bound = problem._lower(value)
     if term.kind is not bound.kind:
         raise TypeError("CP-SAT comparison requires operands of the same type")
@@ -177,13 +184,13 @@ def _matching_bound(term: _Term, value: object, problem: CpSatProblem) -> int | 
 
 
 @_predicates.handles(Eq)
-def _equal(node: Eq, problem: CpSatProblem) -> list[_Constraint]:
+def _equal(node: Eq, problem: _CpSatProblem) -> list[_Constraint]:
     left = problem._lower(node.left)
     return [left.value == _matching_bound(left, node.right, problem)]
 
 
 @_predicates.handles(InRange)
-def _range(node: InRange, problem: CpSatProblem) -> list[_Constraint]:
+def _range(node: InRange, problem: _CpSatProblem) -> list[_Constraint]:
     term = problem._lower(node.col)
     constraints: list[_Constraint] = []
     if node.lo is not None:
@@ -196,5 +203,5 @@ def _range(node: InRange, problem: CpSatProblem) -> list[_Constraint]:
 
 
 @_predicates.handles(And)
-def _both(node: And, problem: CpSatProblem) -> list[_Constraint]:
+def _both(node: And, problem: _CpSatProblem) -> list[_Constraint]:
     return _predicates.evaluate(node.left, problem) + _predicates.evaluate(node.right, problem)

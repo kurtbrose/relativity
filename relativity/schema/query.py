@@ -1,11 +1,13 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+from functools import cmp_to_key
 from bisect import bisect_left, bisect_right
-from typing import Any, Iterable, Iterator, Sequence, cast
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence, TypeVar, cast
 
-from .expr import Add, Expr, Eq, Follow, InRange, Subtract, Tuple, _value
+from .expr import Add, Column, Expr, Eq, Follow, InRange, Order, Subtract, Tuple, _columns_in, _value
 from .index import OrderedIndex, index_key
+from .solve import Domain, _Assignment, _Inputs, _bind
 if True:  # pragma: no cover - for type checking without runtime import
     from .schema import Schema, Table  # type: ignore
 
@@ -234,74 +236,143 @@ class Planner:
         return idx_base is base
 
 
-class RowStream(Iterable[object]):
-    def __init__(
-        self,
-        schema: "Schema",
-        tables: Sequence[type["Table"]],
-        preds: Sequence[Expr] | None = None,
-        order: tuple[Expr, bool] | None = None,
-    ) -> None:
-        self._schema = schema
-        self._tables = list(tables)
-        self._preds = list(preds or [])
-        self._order = order
+R = TypeVar("R")
+Value = TypeVar("Value")
 
-    def filter(self, *exprs: Expr) -> "RowStream":
-        return RowStream(self._schema, self._tables, self._preds + list(exprs), self._order)
 
-    def order_by(self, key: Expr, id: bool = True) -> "RowStream":
-        if len(self._tables) != 1:
-            raise TypeError("order_by() requires exactly one table")
-        return RowStream(self._schema, self._tables, self._preds, (key, id))
+@dataclass(frozen=True)
+class Result:
+    _values: Mapping[Column[Any], object]
 
-    def __iter__(self) -> Iterator[object]:
-        with self._schema._lock:
-            results = self._select()
-        yield from results
+    def value(self, column: Column[Value]) -> Value:
+        """Read a selected column in its declared Python type."""
+        return cast(Value, self._values[column])
+
+
+@dataclass(frozen=True)
+class Query(Iterable[R]):
+    """One fluent query for live rows or bounded solve inputs."""
+
+    unknowns: Mapping[Column[Any], Domain[Any]] = field(default_factory=dict)
+    inputs: Sequence[_Inputs] = field(default_factory=lambda: ({},))
+    _schema: Schema | None = field(default=None, repr=False)
+    _tables: tuple[type[Table], ...] = field(default=(), repr=False)
+    _predicates: tuple[Expr[bool], ...] = field(default=(), repr=False)
+    _ordering: tuple[Order[Any], ...] = field(default=(), repr=False)
+    _groups: tuple[Expr[Any], ...] = field(default=(), repr=False)
+    _selected: tuple[Column[Any], ...] = field(default=(), repr=False)
+
+    def __post_init__(self) -> None:
+        for column, domain in self.unknowns.items():
+            if column.value_type is not type(domain.lower):
+                raise TypeError(f"domain type does not match {column.name}")
+
+    def where(self, *predicates: Expr[bool]) -> Query[R]:
+        return replace(self, _predicates=(*self._predicates, *predicates))
+
+    def order_by(self, *ordering: Order[Any]) -> Query[R]:
+        return replace(self, _ordering=(*self._ordering, *ordering))
+
+    def group_by(self, *keys: Expr[Any]) -> Query[R]:
+        """Keep the first ranked result for each group key."""
+        return replace(self, _groups=(*self._groups, *keys))
+
+    def select(self, *columns: Column[Any]) -> Query[Result]:
+        return cast("Query[Result]", replace(self, _selected=columns))
+
+    def _rank(self, env: dict[type, object]) -> tuple[Any, ...]:
+        return tuple(order.expr.eval(env) for order in self._ordering)
+
+    def _varies(self, expression: Expr[Any]) -> bool:
+        return any(column in self.unknowns for column in _columns_in(expression))
+
+    def _compare(self, left: tuple[Any, ...], right: tuple[Any, ...]) -> int:
+        for a, b, order in zip(left, right, self._ordering):
+            if a != b:
+                precedes = a > b if order.descending else a < b
+                return -1 if precedes else 1
+        return 0
+
+    def _finalize(self, envs: Iterable[dict[type, object]]) -> Iterator[dict[type, object]]:
+        if self._ordering:
+            rank_key = cmp_to_key(self._compare)
+            envs = sorted(envs, key=lambda env: rank_key(self._rank(env)))
+
+        seen = set()
+        for env in envs:
+            if self._groups:
+                group = tuple(key.eval(env) for key in self._groups)
+                if group in seen:
+                    continue
+                seen.add(group)
+            yield env
+
+    def _project(self, env: dict[type, object], columns: Sequence[Column[Any]]) -> Result:
+        return Result({column: column.eval(env) for column in columns})
+
+    def _execute(self, solve_row: Callable[[_Inputs], _Assignment | None]) -> list[Result]:
+        if self._schema is not None:
+            raise TypeError("this query is bound to a live schema")
+        if any(self._varies(key) for key in self._groups):
+            raise ValueError("solve groups must depend on bound inputs")
+        candidates = []
+        for inputs in self.inputs:
+            assignment = solve_row(inputs)
+            if assignment is not None:
+                candidates.append(_bind(inputs, assignment))
+        columns = self._selected or tuple(self.unknowns)
+        return [self._project(env, columns) for env in self._finalize(candidates)]
+
+    def __iter__(self) -> Iterator[R]:
+        schema = self._live_schema()
+        with schema._lock:
+            results = []
+            for env in self._finalize(self._scan(schema)):
+                if self._selected:
+                    results.append(self._project(env, self._selected))
+                else:
+                    rows = tuple(env[table] for table in self._tables)
+                    results.append(rows[0] if len(rows) == 1 else rows)
+        yield from cast("list[R]", results)
 
     def update(self, **changes: object) -> int:
-        """Apply the same field values to every selected row and return the count."""
-        if len(self._tables) != 1:
-            raise TypeError("update() requires exactly one table")
-        with self._schema._lock:
-            rows = cast("list[Table]", self._select())
-            return self._schema.update(dict.fromkeys(rows, changes))
+        """Apply the same checked edit to live rows selected by this query."""
+        schema = self._live_schema()
+        if len(self._tables) != 1 or self._selected:
+            raise TypeError("update() requires one live table without projection")
+        with schema._lock:
+            rows = (cast("Table", env[self._tables[0]]) for env in self._finalize(self._scan(schema)))
+            return schema.update(dict.fromkeys(rows, changes))
 
-    def _select(self) -> list[object]:
-        planner = Planner(self._schema)
-        plans, residual = planner.plan(self._tables, _normalize(self._preds))
-        results: list[object | tuple[object, ...]] = []
-        env: dict[type["Table"], object] = {}
+    def _live_schema(self) -> Schema:
+        if self._schema is None:
+            raise TypeError("pass this query to a solve executor")
+        return self._schema
 
-        def backtrack(i: int, combo: tuple[object, ...]) -> None:
-            if i == len(plans):
+    def _scan(self, schema: Schema) -> Iterator[dict[type, object]]:
+        planner = Planner(schema)
+        plans, residual = planner.plan(self._tables, _normalize(self._predicates))
+        env: dict[type, object] = {}
+
+        def backtrack(index: int) -> Iterator[dict[type, object]]:
+            if index == len(plans):
                 if all(pred.eval(env) for pred in residual):
-                    results.append(combo if len(combo) > 1 else combo[0])
+                    yield env.copy()
                 return
-            plan = plans[i]
-            rows = plan.scan.run(self._schema, env)
-            for row in rows:
+            plan = plans[index]
+            for row in plan.scan.run(schema, env):
                 env[plan.table] = row
-                backtrack(i + 1, combo + (row,))
+                yield from backtrack(index + 1)
             env.pop(plan.table, None)
 
-        backtrack(0, tuple())
-
-        if self._order:
-            key_expr, use_insertion_order = self._order
-            tbl = self._tables[0]
-            if use_insertion_order:
-                base = getattr(tbl, "__table__", tbl)
-                positions = {row: pos for pos, row in enumerate(self._schema._tables.get(base, {}))}
-                results.sort(key=positions.__getitem__)
-
-            def _sort_key(row: object):
-                return key_expr.eval({tbl: row})
-
-            results.sort(key=_sort_key)
-
-        return results
+        results = backtrack(0)
+        if self._ordering and len(self._tables) == 1:
+            table = self._tables[0]
+            base = getattr(table, "__table__", table)
+            positions = {row: pos for pos, row in enumerate(schema._tables.get(base, {}))}
+            yield from sorted(results, key=lambda item: positions[item[table]])
+        else:
+            yield from results
 
 
-__all__ = ["RowStream"]
+__all__ = ["Query", "Result"]

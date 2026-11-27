@@ -8,7 +8,7 @@ from functools import cached_property
 import pytest
 
 from relativity.schema import (
-    And, Domain, Eq, Evaluator, Expr, Field, Model, Not, Or, Schema, SolveRequest, solve_python,
+    And, Domain, Eq, Evaluator, Expr, Field, Model, Not, Or, Query, Result, Schema, solve_python,
 )
 
 
@@ -100,40 +100,43 @@ def test_booking_adapter_binds_known_fields_and_solves_unknowns():
         end: Field[datetime] = Field()
         duration: Field[timedelta] = Field()
 
+    class Spot(Model):
+        name: Field[str] = Field()
+        garage: Field[str] = Field()
+        priority: Field[int] = Field()
+
     rule = (
         (Slot.start >= Window.start)
         & (Slot.end <= Window.end)
         & (Slot.end == Slot.start + Window.duration)
         & (Slot.end - Slot.start >= timedelta(minutes=30))
     )
-
     epoch = datetime(2026, 11, 27, tzinfo=timezone.utc)
-    horizon = epoch + timedelta(days=1)
-
-    domain = Domain(epoch, horizon, step=timedelta(minutes=30))
     day = [epoch + timedelta(minutes=30 * step) for step in range(49)]
     duration = timedelta(minutes=90)
-    for window, expected in [
-        (Window(day[16], day[30], duration), (day[16], day[19])),
-        (Window(day[16] + timedelta(minutes=1), day[30], duration), (day[17], day[20])),
-        (Window(day[18], day[20], duration), None),
-        (Window(day[16], day[30], timedelta(minutes=15)), None),
-    ]:
-        request = SolveRequest(
-            inputs={Window: window},
-            unknowns={Slot.start: domain, Slot.end: domain},
-            where=rule,
-            minimize=Slot.start,
-            select=(Slot.start, Slot.end),
-        )
-        for execute in (solve_python, solve_ortools):
-            result = execute(request)
-            if result is None:
-                assert expected is None
-            else:
-                booking = Slot(result.value(Slot.start), result.value(Slot.end))
-                assert (booking.start, booking.end) == expected
-                assert rule.eval({Slot: booking, Window: window})
+    grid = Domain(day[0], day[-1], step=timedelta(minutes=30))
+    inputs = [
+        {Spot: Spot("low priority", "east", 1), Window: Window(day[16], day[30], duration)},
+        {Spot: Spot("east winner", "east", 2),
+         Window: Window(day[16] + timedelta(minutes=1), day[30], duration)},
+        {Spot: Spot("later opening", "east", 2), Window: Window(day[18], day[30], duration)},
+        {Spot: Spot("west winner", "west", 2), Window: Window(day[16], day[30], duration)},
+        {Spot: Spot("infeasible", "east", 3), Window: Window(day[18], day[20], duration)},
+        {Spot: Spot("too short", "west", 3), Window: Window(day[16], day[30], timedelta(minutes=15))},
+    ]
+    query = (
+        Query(inputs=inputs, unknowns={Slot.start: grid, Slot.end: grid})
+        .where(rule)
+        .order_by(Spot.priority.desc(), Slot.start.asc(), Slot.end.desc())
+        .group_by(Spot.garage)
+        .select(Spot.name, Slot.start, Slot.end)
+    )
+
+    expected = [("west winner", day[16], day[19]), ("east winner", day[17], day[20])]
+    for execute in (solve_python, solve_ortools):
+        result = execute(query)
+        assert [(row.value(Spot.name), row.value(Slot.start), row.value(Slot.end))
+                for row in result] == expected
 
 
 def test_query_ordered_index_handles_row_dependent_arithmetic_bounds():
@@ -150,8 +153,43 @@ def test_query_ordered_index_handles_row_dependent_arithmetic_bounds():
     schema.add(matching)
     schema.add(other)
     schema.ordered_index(Slot.end)
-    assert list(schema.all(Slot).filter(Slot.end == Slot.start + hour)) == [matching]
-    assert list(schema.all(Slot).filter(Slot.end <= Slot.start + hour)) == [matching]
+    assert list(schema.all(Slot).where(Slot.end == Slot.start + hour)) == [matching]
+    assert list(schema.all(Slot).where(Slot.end <= Slot.start + hour)) == [matching]
+
+
+def test_live_fetches_and_solve_inputs_use_the_same_fluent_query():
+    schema = Schema()
+
+    class Parcel(schema.Table):
+        name: str
+        shelf: str
+        pieces: int
+
+    rows = [
+        Parcel("east first", "east", 3),
+        Parcel("east tied", "east", 3),
+        Parcel("rejected", "north", 1),
+        Parcel("west first", "west", 5),
+        Parcel("west lower", "west", 2),
+    ]
+    for row in rows:
+        schema.add(row)
+    schema.index(Parcel.shelf)
+
+    def grouped(query: Query[object]) -> Query[Result]:
+        return (
+            query.where(Parcel.pieces >= 2)
+            .order_by(Parcel.pieces.desc())
+            .group_by(Parcel.shelf)
+            .select(Parcel.shelf, Parcel.name)
+        )
+
+    live = grouped(schema.all(Parcel))
+    bound = grouped(Query(inputs=[{Parcel: row} for row in rows]))
+    assert list(live) == solve_python(bound)
+    assert [row.value(Parcel.name) for row in solve_python(bound)] == [
+        "west first", "east first"
+    ]
 
 
 def test_relational_fake_and_sqlalchemy_mirror_share_a_predicate():
@@ -180,7 +218,7 @@ def test_relational_fake_and_sqlalchemy_mirror_share_a_predicate():
     records = [("east", 2), ("east", 1), ("west", 5)]
     for shelf, pieces in records:
         schema.add(Parcel(shelf, pieces))
-    local = list(schema.all(Parcel).filter(rule))
+    local = list(schema.all(Parcel).where(rule))
     assert [(row.shelf, row.pieces) for row in local] == [("east", 2)]
 
     binding = mirror(StoredParcel, fields=Parcel)
@@ -233,4 +271,4 @@ def test_relational_fake_and_sqlalchemy_mirror_share_a_predicate():
 
     matched = local[0]
     matched.pieces = 1
-    assert list(schema.all(Parcel).filter(rule)) == []
+    assert list(schema.all(Parcel).where(rule)) == []

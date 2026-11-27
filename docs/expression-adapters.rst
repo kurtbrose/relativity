@@ -12,12 +12,11 @@ Four examples
 * **Log search.** A timestamp window and request identifier form one predicate.
   Python evaluates it over native records. A Cloud Logging evaluator renders
   the same tree using explicitly mapped field paths.
-* **Booking.** A window and duration are inputs. Start and end are unknown
-  UTC datetimes. Shared arithmetic nodes represent adding a duration to a
-  timestamp and subtracting two timestamps. Both executors consume the same
-  solve request, including its search grid and objective. CP-SAT uses
-  whole-second integer arithmetic. Python evaluates the predicate with
-  native datetime and duration values.
+* **Booking.** Each spot supplies a window and duration as inputs. Start and
+  end are unknown UTC datetimes. Both executors consume the same search grid,
+  rule, ordering, and grouping, then return the highest-ranked booking per
+  garage. CP-SAT uses whole-second integer arithmetic. Python evaluates the
+  predicate with native datetime and duration values.
 * **Authorization.** A model-field test composes with a custom role check.
   The authorization evaluator short-circuits and shares a lazy role lookup
   across branches. A denial retains the last attempted branch's reason.
@@ -77,11 +76,11 @@ All four paths reuse the expression nodes and operator definitions.
 The model layer also supplies the class-field versus instance-value
 descriptor behavior. The authorization example declares one domain-specific
 role node and keeps its exception and lookup semantics in its evaluator.
-The booking example supplies the known input, decision domains, rule, objective,
-and selected columns in one request. The executor owns variable allocation,
-constraint translation, and result decoding. The SQLAlchemy example reflects
-field metadata and reuses the
-ORM's existing query and object lifecycle.
+The booking example supplies inputs, decision domains, and typed expressions in
+one query. Relativity owns the fluent builder, global ranking, and grouping.
+The backend owns how to find a feasible assignment for each input. The
+SQLAlchemy example reflects field metadata and reuses the ORM's existing query
+and object lifecycle.
 
 The shared dispatcher is 36 physical lines. Moving the existing Cloud
 Logging renderer onto it grew that adapter from 64 to 84 lines. That is a cost
@@ -98,8 +97,21 @@ can be exercised without calling Cloud Logging. Subtree
 delegation is explicit, which lets the caller preserve evaluation order and
 keeps backend selection out of model declarations.
 
-Running a solve request
------------------------
+Running a query
+---------------
+
+The same fluent API also builds a live query. With no explicit projection,
+iteration returns the original row objects. With a projection, query results
+provide typed access through ``value(column)``::
+
+    rows = (
+        schema.all(Parcel)
+        .where(Parcel.pieces >= 2)
+        .order_by(Parcel.pieces.desc())
+        .group_by(Parcel.shelf)
+        .select(Parcel.shelf, Parcel.name)
+    )
+    names = [row.value(Parcel.name) for row in rows]
 
 Install the solver dependency with ``pip install "relativity[ortools]"``, or use
 the editable-install command above when working from a checkout. The booking
@@ -107,26 +119,25 @@ example gives either executor the same request::
 
     from datetime import timedelta
 
-    from relativity.schema import Domain, SolveRequest, solve_python
+    from relativity.schema import Domain, Query, solve_python
     from relativity.schema.ortools import solve as solve_ortools
 
     grid = Domain(earliest, latest, step=timedelta(minutes=30))
-    request = SolveRequest(
-        inputs={Window: window},
-        unknowns={Slot.start: grid, Slot.end: grid},
-        where=rule,
-        minimize=Slot.start,
-        select=(Slot.start, Slot.end),
+    query = (
+        Query(inputs=opportunities, unknowns={Slot.start: grid, Slot.end: grid})
+        .where(rule)
+        .order_by(Spot.priority.desc(), Slot.start.asc(), Slot.end.desc())
+        .group_by(Spot.garage)
+        .select(Spot.name, Slot.start, Slot.end)
     )
-    solution = solve_ortools(request)  # Or solve_python(request).
-    if solution is not None:
-        booking = Slot(solution.value(Slot.start), solution.value(Slot.end))
+    bookings = solve_ortools(query)  # Or solve_python(query).
 
 An unknown takes precedence over a bound input field. The domain starts at
 its lower bound and advances by the specified step up to its inclusive upper
-bound. Python enumerates small grids and rejects requests above its candidate
-limit. CP-SAT encodes a stepped domain as a linear constraint. It supports
-equality, ranges, conjunctions, and supported linear arithmetic, and raises
-for unsupported nodes. A result of ``None`` means the request was infeasible.
-When several assignments have the same objective score, either executor may
-return any of them.
+bound. Python enumerates small grids. CP-SAT encodes a stepped domain as a
+linear constraint and optimizes the unknown-dependent order terms
+lexicographically. Both executors apply the complete ordering to the solved
+rows. Group keys use bound inputs, and the first ranked row for each group
+is returned. Infeasible inputs produce no row. An exact tie between input
+rows preserves their original order. Within one input, either executor may
+return any assignment that ties on all ordering terms.
