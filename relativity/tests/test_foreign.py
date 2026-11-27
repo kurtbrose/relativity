@@ -15,7 +15,7 @@ def test_foreign_keys_and_reverse_lookup():
         student: Ref[Student]
         course: Ref[Course]
 
-    schema.index(Enrollment.student)
+    students = schema.index(Enrollment.student)
     schema.index(Enrollment.course)
 
     alice = Student("alice")
@@ -25,6 +25,8 @@ def test_foreign_keys_and_reverse_lookup():
 
     enr = Enrollment(schema.ref(alice), schema.ref(math))
     schema.add(enr)
+    assert enr.student is alice
+    assert list(students.data[alice]) == [enr]
 
     res = list(
         schema.all(Student, Course, Enrollment).filter(
@@ -35,8 +37,9 @@ def test_foreign_keys_and_reverse_lookup():
     )
     assert res == [(alice, math, enr)]
 
-    alice2 = schema.replace(alice, name="Alice")
-    assert schema.get(enr.student) is alice2
+    alice.name = "Alice"
+    assert enr.student is alice
+    assert enr.student.name == "Alice"
 
     res = list(
         schema.all(Student, Course, Enrollment).filter(
@@ -45,10 +48,10 @@ def test_foreign_keys_and_reverse_lookup():
             Course == Enrollment.course,
         )
     )
-    assert res == [(alice2, math, enr)]
+    assert res == [(alice, math, enr)]
 
     with pytest.raises(KeyError):
-        schema.remove(alice2)
+        schema.remove(alice)
 
     schema.remove(enr)
-    schema.remove(alice2)
+    schema.remove(alice)

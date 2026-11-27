@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, Set
+from typing import Any, Dict, Mapping, Set
 
 
 class Expr:
@@ -43,12 +43,39 @@ class Column(Expr):
     def __ge__(self, other: object) -> "InRange":  # type: ignore[override]
         return InRange(self, other, True, None, False)
 
+    def follow(self, column: Column) -> Follow:
+        """Read a field from the row referenced by this column."""
+        return Follow(self, column)
+
     def eval(self, env: Dict[type[object], object]) -> Any:  # pragma: no cover - trivial
-        row = env[self.table]
-        val = getattr(row, self.name)
-        if hasattr(val, "id") and type(val).__name__ == "Ref":
-            return val.id
-        return val
+        return _read_field(env, env[self.table], self.name)
+
+
+class _ProposedEnv(dict[type[object], object]):
+    def __init__(self, proposed: Mapping[object, object]) -> None:
+        super().__init__()
+        self.proposed = proposed
+
+
+def _read_field(env: Dict[type[object], object], row: object, name: str) -> Any:
+    if isinstance(env, _ProposedEnv):
+        row = env.proposed.get(row, row)
+    return getattr(row, name)
+
+
+@dataclass(frozen=True)
+class Follow(Expr):
+    reference: Column
+    column: Column
+
+    def __eq__(self, other: object) -> Eq:  # type: ignore[override]
+        return Eq(self, other)
+
+    def eval(self, env: Dict[type[object], object]) -> Any:
+        row = self.reference.eval(env)
+        if row is None:
+            return None
+        return _read_field(env, row, self.column.name)
 
 
 @dataclass(frozen=True, init=False)
@@ -80,38 +107,40 @@ class Tuple(Expr):
 def _value(val: object, env: Dict[type[object], object]) -> object:
     if isinstance(val, Expr):
         return val.eval(env)
-    if hasattr(val, "id") and type(val).__name__ == "Ref":
-        return val.id
     if isinstance(val, type) and val in env:
-        row = env[val]
-        schema = getattr(val, "__schema__", getattr(getattr(val, "__table__", None), "__schema__", None))
-        if schema is not None:
-            return schema._row_ids[row]
-        return row
+        return env[val]
     return val
 
 
-def _tables_in_expr(expr: Expr) -> Set[type["Table"]]:
+def _tables_in_expr(expr: object, *, allow_follow: bool = False) -> Set[type["Table"]]:
     if isinstance(expr, Column):
         return {expr.table}
+    if isinstance(expr, Follow):
+        if not allow_follow:
+            raise ValueError("indexes cannot follow row references")
+        return {expr.reference.table}
     if isinstance(expr, Tuple):
         tables: Set[type["Table"]] = set()
         for sub in expr.exprs:
-            tables |= _tables_in_expr(sub)
+            tables |= _tables_in_expr(sub, allow_follow=allow_follow)
         return tables
     if isinstance(expr, Eq):
-        return _tables_in_expr(expr.left) | _tables_in_expr(expr.right)
+        return _tables_in_expr(expr.left, allow_follow=allow_follow) | _tables_in_expr(
+            expr.right, allow_follow=allow_follow
+        )
     if isinstance(expr, InRange):
-        tables = _tables_in_expr(expr.col)
+        tables = _tables_in_expr(expr.col, allow_follow=allow_follow)
         if isinstance(expr.lo, Expr):
-            tables |= _tables_in_expr(expr.lo)
+            tables |= _tables_in_expr(expr.lo, allow_follow=allow_follow)
         if isinstance(expr.hi, Expr):
-            tables |= _tables_in_expr(expr.hi)
+            tables |= _tables_in_expr(expr.hi, allow_follow=allow_follow)
         return tables
     if isinstance(expr, And) or isinstance(expr, Or):
-        return _tables_in_expr(expr.left) | _tables_in_expr(expr.right)
+        return _tables_in_expr(expr.left, allow_follow=allow_follow) | _tables_in_expr(
+            expr.right, allow_follow=allow_follow
+        )
     if isinstance(expr, Not):
-        return _tables_in_expr(expr.expr)
+        return _tables_in_expr(expr.expr, allow_follow=allow_follow)
     return set()
 
 

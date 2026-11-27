@@ -2,11 +2,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from bisect import bisect_left, bisect_right
-from typing import Any, Iterable, Iterator, Sequence
-import sys
+from typing import Any, Iterable, Iterator, Sequence, cast
 
-from .expr import Expr, Eq, InRange, Tuple, _value
-from .index import OrderedIndex
+from .expr import Expr, Eq, Follow, InRange, Tuple, _value
+from .index import OrderedIndex, index_key
 if True:  # pragma: no cover - for type checking without runtime import
     from .schema import Schema, Table  # type: ignore
 
@@ -27,8 +26,7 @@ class FullScan(Scan):
     base: type
 
     def run(self, s: "Schema", env: dict[type["Table"], object] | None = None) -> list[object]:
-        row_ids = s._row_ids
-        return sorted(s._tables.get(self.base, set()), key=row_ids.__getitem__)
+        return list(s._tables.get(self.base, {}))
 
 
 @dataclass(frozen=True)
@@ -48,25 +46,28 @@ class EqScan(Scan):
         )
         if self.ordered:
             keys = idx.keys
-            lo = bisect_left(keys, (key, -1))
-            hi = bisect_right(keys, (key, sys.maxsize))
-            return [s._all_rows[rid] for _, rid in keys[lo:hi]]
-        ids = sorted(idx.data.get(key, set()))
-        return [s._all_rows[i] for i in ids]
+            lo = bisect_left(keys, key, key=index_key)
+            hi = bisect_right(keys, key, key=index_key)
+            return [row for _, row in keys[lo:hi]]
+        return list(idx.data.get(key, {}))
 
 
 @dataclass(frozen=True)
 class RangeScan(Scan):
     base: type
     index: OrderedIndex
-    lo: tuple[Any, int] | None
-    hi: tuple[Any, int] | None
+    lo: object | None
+    lo_inc: bool
+    hi: object | None
+    hi_inc: bool
 
     def run(self, s: "Schema", env: dict[type["Table"], object] | None = None) -> list[object]:
         keys = self.index.keys
-        lo_pos = 0 if self.lo is None else bisect_left(keys, self.lo)
-        hi_pos = len(keys) if self.hi is None else bisect_right(keys, self.hi)
-        return [s._all_rows[rid] for _, rid in keys[lo_pos:hi_pos]]
+        lower = bisect_left if self.lo_inc else bisect_right
+        upper = bisect_right if self.hi_inc else bisect_left
+        lo = 0 if self.lo is None else lower(keys, _value(self.lo, env or {}), key=index_key)
+        hi = len(keys) if self.hi is None else upper(keys, _value(self.hi, env or {}), key=index_key)
+        return [row for _, row in keys[lo:hi]]
 
 
 @dataclass(frozen=True)
@@ -76,8 +77,7 @@ class BoolScan(Scan):
 
     def run(self, s: "Schema", env: dict[type["Table"], object] | None = None) -> list[object]:
         idx = s._indices[self.index_expr]
-        ids = sorted(idx.data.get(True, set()))
-        return [s._all_rows[i] for i in ids]
+        return list(idx.data.get(True, {}))
 
 
 def _norm_one(pred: Expr) -> Expr:
@@ -153,7 +153,7 @@ class Planner:
                 for pred in preds:
                     if isinstance(pred, Eq):
                         for expr, other in ((pred.left, pred.right), (pred.right, pred.left)):
-                            if expr is sub:
+                            if expr is sub and not isinstance(other, Follow):
                                 keys.append(other)
                                 used.append(pred)
                                 match = True
@@ -173,6 +173,8 @@ class Planner:
         for pred in list(preds):
             if isinstance(pred, Eq):
                 for expr, other in ((pred.left, pred.right), (pred.right, pred.left)):
+                    if isinstance(other, Follow):
+                        continue
                     idx = self.s._indices.get(expr)
                     if idx and self._same_base(idx.table, base):
                         if idx.where is not None and idx.where not in preds:
@@ -216,15 +218,7 @@ class Planner:
             if idx:
                 if idx.where is not None:
                     preds.remove(idx.where)
-                lo = None
-                hi = None
-                if pred.lo is not None:
-                    key = _value(pred.lo, {})
-                    lo = (key, 0 if pred.lo_inc else sys.maxsize)
-                if pred.hi is not None:
-                    key = _value(pred.hi, {})
-                    hi = (key, sys.maxsize if pred.hi_inc else -1)
-                return RangeScan(base, idx, lo, hi)
+                return RangeScan(base, idx, pred.lo, pred.lo_inc, pred.hi, pred.hi_inc)
         return None
 
     @staticmethod
@@ -255,9 +249,21 @@ class RowStream(Iterable[object]):
         return RowStream(self._schema, self._tables, self._preds, (key, id))
 
     def __iter__(self) -> Iterator[object]:
+        with self._schema._lock:
+            results = self._select()
+        yield from results
+
+    def update(self, **changes: object) -> int:
+        """Apply the same field values to every selected row and return the count."""
+        if len(self._tables) != 1:
+            raise TypeError("update() requires exactly one table")
+        with self._schema._lock:
+            rows = cast("list[Table]", self._select())
+            return self._schema.update(dict.fromkeys(rows, changes))
+
+    def _select(self) -> list[object]:
         planner = Planner(self._schema)
         plans, residual = planner.plan(self._tables, _normalize(self._preds))
-        row_ids = self._schema._row_ids
         results: list[object | tuple[object, ...]] = []
         env: dict[type["Table"], object] = {}
 
@@ -276,16 +282,19 @@ class RowStream(Iterable[object]):
         backtrack(0, tuple())
 
         if self._order:
-            key_expr, use_id = self._order
+            key_expr, use_insertion_order = self._order
             tbl = self._tables[0]
+            if use_insertion_order:
+                base = getattr(tbl, "__table__", tbl)
+                positions = {row: pos for pos, row in enumerate(self._schema._tables.get(base, {}))}
+                results.sort(key=positions.__getitem__)
 
             def _sort_key(row: object):
-                val = key_expr.eval({tbl: row})
-                return (val, row_ids[row]) if use_id else val
+                return key_expr.eval({tbl: row})
 
             results.sort(key=_sort_key)
 
-        yield from results
+        return results
 
 
 __all__ = ["RowStream"]
