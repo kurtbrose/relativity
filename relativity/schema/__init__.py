@@ -3,6 +3,7 @@ from .expr import Add, Subtract, Expr, Column, Tuple, Eq, InRange, And, Or, Not
 from .evaluator import Evaluator
 from .index import Index, OrderedIndex
 from .query import RowStream
+from .solve import Domain, Solution, SolveRequest, solve_python
 
 __all__ = [
     "Model",
@@ -25,4 +26,8 @@ __all__ = [
     "Index",
     "OrderedIndex",
     "RowStream",
+    "Domain",
+    "Solution",
+    "SolveRequest",
+    "solve_python",
 ]

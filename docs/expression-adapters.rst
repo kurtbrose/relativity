@@ -14,9 +14,10 @@ Four examples
   the same tree using explicitly mapped field paths.
 * **Booking.** A window and duration are inputs. Start and end are unknown
   UTC datetimes. Shared arithmetic nodes represent adding a duration to a
-  timestamp and subtracting two timestamps. The CP-SAT adapter lowers them
-  to whole-second integer arithmetic. Python evaluates the same predicate
-  with native datetime and duration values.
+  timestamp and subtracting two timestamps. Both executors consume the same
+  solve request, including its search grid and objective. CP-SAT uses
+  whole-second integer arithmetic. Python evaluates the predicate with
+  native datetime and duration values.
 * **Authorization.** A model-field test composes with a custom role check.
   The authorization evaluator short-circuits and shares a lazy role lookup
   across branches. A denial retains the last attempted branch's reason.
@@ -76,11 +77,10 @@ All four paths reuse the expression nodes and operator definitions.
 The model layer also supplies the class-field versus instance-value
 descriptor behavior. The authorization example declares one domain-specific
 role node and keeps its exception and lookup semantics in its evaluator.
-The booking example now delegates constraint lowering and native result
-decoding to the optional CP-SAT adapter. Its solver setup fell from 59 to 12
-nonblank lines, excluding the models, rule, imports, and test assertions.
-Booking still supplies the known input, decision bounds, objective, and
-result model. The SQLAlchemy example reflects field metadata and reuses the
+The booking example supplies the known input, decision domains, rule, objective,
+and selected columns in one request. The executor owns variable allocation,
+constraint translation, and result decoding. The SQLAlchemy example reflects
+field metadata and reuses the
 ORM's existing query and object lifecycle.
 
 The shared dispatcher is 36 physical lines. Moving the existing Cloud
@@ -98,25 +98,35 @@ can be exercised without calling Cloud Logging. Subtree
 delegation is explicit, which lets the caller preserve evaluation order and
 keeps backend selection out of model declarations.
 
-Using the CP-SAT adapter
-------------------------
+Running a solve request
+-----------------------
 
 Install the solver dependency with ``pip install "relativity[ortools]"``, or use
 the editable-install command above when working from a checkout. The booking
-example uses the following solver setup::
+example gives either executor the same request::
 
-    from relativity.schema.ortools import CpSatProblem
+    from datetime import timedelta
 
-    problem = CpSatProblem(inputs={Window: window})
-    problem.variable(Slot.start, earliest, latest)
-    problem.variable(Slot.end, earliest, latest)
-    problem.require(rule)
-    problem.minimize(Slot.start)
-    solution = problem.solve()
+    from relativity.schema import Domain, SolveRequest, solve_python
+    from relativity.schema.ortools import solve as solve_ortools
+
+    grid = Domain(earliest, latest, step=timedelta(minutes=30))
+    request = SolveRequest(
+        inputs={Window: window},
+        unknowns={Slot.start: grid, Slot.end: grid},
+        where=rule,
+        minimize=Slot.start,
+        select=(Slot.start, Slot.end),
+    )
+    solution = solve_ortools(request)  # Or solve_python(request).
     if solution is not None:
         booking = Slot(solution.value(Slot.start), solution.value(Slot.end))
 
-An explicitly declared variable takes precedence over a bound input field.
-The adapter translates equality, ranges, conjunctions, and supported linear
-arithmetic. Unsupported nodes raise during translation. A result of ``None``
-means the constraints were infeasible.
+An unknown takes precedence over a bound input field. The domain starts at
+its lower bound and advances by the specified step up to its inclusive upper
+bound. Python enumerates small grids and rejects requests above its candidate
+limit. CP-SAT encodes a stepped domain as a linear constraint. It supports
+equality, ranges, conjunctions, and supported linear arithmetic, and raises
+for unsupported nodes. A result of ``None`` means the request was infeasible.
+When several assignments have the same objective score, either executor may
+return any of them.

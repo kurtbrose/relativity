@@ -4,15 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Mapping, TypeVar, cast
+from typing import Any, Mapping, cast
 
 from ortools.sat.python import cp_model
 
 from .evaluator import Evaluator
 from .expr import Add, And, Column, Eq, Expr, InRange, Subtract
+from .solve import Domain, Objective, Scalar, Solution, SolveRequest, T
 
-Scalar = int | datetime | timedelta
-T = TypeVar("T", bound=Scalar)
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _SECOND = timedelta(seconds=1)
 _Constraint = cp_model.BoundedLinearExpression | bool
@@ -38,15 +37,6 @@ def _encode(value: Scalar) -> int:
     raise TypeError(f"unsupported CP-SAT scalar: {type(value).__name__}")
 
 
-@dataclass(frozen=True)
-class Solution:
-    _values: Mapping[Column[Any], Scalar]
-
-    def value(self, column: Column[T]) -> T:
-        """Read a decision variable in the column's declared Python type."""
-        return cast(T, self._values[column])
-
-
 class CpSatProblem:
     """Bind concrete records and choose values for explicitly declared columns.
 
@@ -59,7 +49,9 @@ class CpSatProblem:
         self._model = cp_model.CpModel()
         self._variables: dict[Column[Any], cp_model.IntVar] = {}
 
-    def variable(self, column: Column[T], lower: T, upper: T) -> None:
+    def variable(
+        self, column: Column[T], lower: T, upper: T, *, step: int | timedelta | None = None
+    ) -> None:
         """Declare an unknown, overriding any input value for this column."""
         kind = column.value_type
         if kind not in (int, datetime, timedelta) or type(lower) is not kind or type(upper) is not kind:
@@ -67,10 +59,14 @@ class CpSatProblem:
         if column in self._variables:
             raise ValueError(f"column is already a variable: {column.table.__name__}.{column.name}")
         lo, hi = _encode(lower), _encode(upper)
-        if lo > hi:
-            raise ValueError("CP-SAT variable lower bound exceeds its upper bound")
+        domain = Domain(lower, upper, step)
+        increment = _encode(domain.increment)
         name = f"{column.table.__name__}.{column.name}"
-        self._variables[column] = self._model.new_int_var(lo, hi, name)
+        variable = self._model.new_int_var(lo, hi, name)
+        if increment != 1:
+            offset = self._model.new_int_var(0, (hi - lo) // increment, f"{name}.step")
+            self._model.add(variable == lo + increment * offset)
+        self._variables[column] = variable
 
     def require(self, *predicates: Expr[bool]) -> None:
         """Add constraints after the entire batch has been translated."""
@@ -82,7 +78,7 @@ class CpSatProblem:
         for constraint in constraints:
             self._model.add(constraint)
 
-    def minimize(self, expression: Expr[int] | Expr[datetime] | Expr[timedelta]) -> None:
+    def minimize(self, expression: Objective) -> None:
         """Minimize an expression in its native units."""
         self._model.minimize(self._lower(expression).value)
 
@@ -113,6 +109,20 @@ class CpSatProblem:
         if kind not in (int, datetime, timedelta):
             raise TypeError(f"unsupported CP-SAT scalar: {kind.__name__}")
         return _Term(_encode(cast(Scalar, value)), cast(type[Scalar], kind))
+
+
+def solve(request: SolveRequest) -> Solution | None:
+    """Run a solve request with CP-SAT and return only the requested columns."""
+    problem = CpSatProblem(inputs=request.inputs)
+    for column, domain in request.unknowns.items():
+        problem.variable(column, domain.lower, domain.upper, step=domain.step)
+    problem.require(request.where)
+    if request.minimize is not None:
+        problem.minimize(request.minimize)
+    result = problem.solve()
+    if result is None:
+        return None
+    return request._project({column: result.value(column) for column in request.unknowns})
 
 
 _scalars = Evaluator[CpSatProblem]()

@@ -8,7 +8,7 @@ from functools import cached_property
 import pytest
 
 from relativity.schema import (
-    And, Eq, Evaluator, Expr, Field, Model, Not, Or, Schema,
+    And, Domain, Eq, Evaluator, Expr, Field, Model, Not, Or, Schema, SolveRequest, solve_python,
 )
 
 
@@ -89,7 +89,7 @@ def test_permission_adapter_preserves_lazy_loading_and_denial_order():
 
 def test_booking_adapter_binds_known_fields_and_solves_unknowns():
     pytest.importorskip("ortools.sat.python.cp_model")
-    from relativity.schema.ortools import CpSatProblem
+    from relativity.schema.ortools import solve as solve_ortools
 
     class Slot(Model):
         start: Field[datetime] = Field()
@@ -110,32 +110,30 @@ def test_booking_adapter_binds_known_fields_and_solves_unknowns():
     epoch = datetime(2026, 11, 27, tzinfo=timezone.utc)
     horizon = epoch + timedelta(days=1)
 
-    def earliest(window: Window) -> Slot | None:
-        problem = CpSatProblem(inputs={Window: window})
-        problem.variable(Slot.start, epoch, horizon)
-        problem.variable(Slot.end, epoch, horizon)
-        problem.require(rule)
-        problem.minimize(Slot.start)
-        solution = problem.solve()
-        if solution is None:
-            return None
-        return Slot(solution.value(Slot.start), solution.value(Slot.end))
-
+    domain = Domain(epoch, horizon, step=timedelta(minutes=30))
     day = [epoch + timedelta(minutes=30 * step) for step in range(49)]
     duration = timedelta(minutes=90)
     for window, expected in [
         (Window(day[16], day[30], duration), (day[16], day[19])),
+        (Window(day[16] + timedelta(minutes=1), day[30], duration), (day[17], day[20])),
         (Window(day[18], day[20], duration), None),
         (Window(day[16], day[30], timedelta(minutes=15)), None),
     ]:
-        result = earliest(window)
-        assert (None if result is None else (result.start, result.end)) == expected
-        candidates = [
-            (start, start + window.duration)
-            for start in day
-            if rule.eval({Slot: Slot(start, start + window.duration), Window: window})
-        ]
-        assert (min(candidates) if candidates else None) == expected
+        request = SolveRequest(
+            inputs={Window: window},
+            unknowns={Slot.start: domain, Slot.end: domain},
+            where=rule,
+            minimize=Slot.start,
+            select=(Slot.start, Slot.end),
+        )
+        for execute in (solve_python, solve_ortools):
+            result = execute(request)
+            if result is None:
+                assert expected is None
+            else:
+                booking = Slot(result.value(Slot.start), result.value(Slot.end))
+                assert (booking.start, booking.end) == expected
+                assert rule.eval({Slot: booking, Window: window})
 
 
 def test_query_ordered_index_handles_row_dependent_arithmetic_bounds():
