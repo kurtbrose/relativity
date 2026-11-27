@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from functools import cmp_to_key
+from itertools import product
 from bisect import bisect_left, bisect_right
-from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence, TypeVar, cast
+from typing import Any, Callable, Generic, Iterable, Iterator, Mapping, Sequence, TypeVar, cast, overload
 
 from .expr import Add, Column, Expr, Eq, Follow, InRange, Order, Subtract, Tuple, _columns_in, _value
 from .index import OrderedIndex, index_key
@@ -236,8 +237,9 @@ class Planner:
         return idx_base is base
 
 
-R = TypeVar("R")
+R = TypeVar("R", covariant=True)
 Value = TypeVar("Value")
+Other = TypeVar("Other")
 
 
 @dataclass(frozen=True)
@@ -250,13 +252,22 @@ class Result:
 
 
 @dataclass(frozen=True)
+class RowSource(Generic[R]):
+    """A model namespace and the existing objects it is bound to."""
+
+    model: type
+    rows: tuple[R, ...]
+
+
+@dataclass(frozen=True)
 class Query(Iterable[R]):
-    """One fluent query for live rows or bounded solve inputs."""
+    """One fluent query for live rows, supplied rows, or bounded solve inputs."""
 
     unknowns: Mapping[Column[Any], Domain[Any]] = field(default_factory=dict)
     inputs: Sequence[_Inputs] = field(default_factory=lambda: ({},))
     _schema: Schema | None = field(default=None, repr=False)
     _tables: tuple[type[Table], ...] = field(default=(), repr=False)
+    _row_sources: tuple[RowSource[object], ...] = field(default=(), repr=False)
     _predicates: tuple[Expr[bool], ...] = field(default=(), repr=False)
     _ordering: tuple[Order[Any], ...] = field(default=(), repr=False)
     _groups: tuple[Expr[Any], ...] = field(default=(), repr=False)
@@ -266,6 +277,29 @@ class Query(Iterable[R]):
         for column, domain in self.unknowns.items():
             if column.value_type is not type(domain.lower):
                 raise TypeError(f"domain type does not match {column.name}")
+
+    @overload
+    @classmethod
+    def from_rows(cls, source: RowSource[Value], /) -> Query[Value]: ...
+
+    @overload
+    @classmethod
+    def from_rows(
+        cls, first: RowSource[Value], second: RowSource[Other], /
+    ) -> Query[tuple[Value, Other]]: ...
+
+    @overload
+    @classmethod
+    def from_rows(cls, *sources: RowSource[object]) -> Query[object]: ...
+
+    @classmethod
+    def from_rows(cls, *sources: RowSource[object]) -> Query[object]:
+        """Build a read-only query over supplied rows, without a storage engine."""
+        if not sources:
+            raise TypeError("from_rows() requires at least one source")
+        if len({source.model for source in sources}) != len(sources):
+            raise ValueError("each row source needs a distinct model namespace")
+        return Query(_row_sources=sources)
 
     def where(self, *predicates: Expr[bool]) -> Query[R]:
         return replace(self, _predicates=(*self._predicates, *predicates))
@@ -311,8 +345,8 @@ class Query(Iterable[R]):
         return Result({column: column.eval(env) for column in columns})
 
     def _execute(self, solve_row: Callable[[_Inputs], _Assignment | None]) -> list[Result]:
-        if self._schema is not None:
-            raise TypeError("this query is bound to a live schema")
+        if self._schema is not None or self._row_sources:
+            raise TypeError("this query is bound to a row source")
         if any(self._varies(key) for key in self._groups):
             raise ValueError("solve groups must depend on bound inputs")
         candidates = []
@@ -324,30 +358,41 @@ class Query(Iterable[R]):
         return [self._project(env, columns) for env in self._finalize(candidates)]
 
     def __iter__(self) -> Iterator[R]:
-        schema = self._live_schema()
+        if self._row_sources:
+            models = tuple(source.model for source in self._row_sources)
+            yield from self._results(self._scan_rows(models), models)
+            return
+        schema = self._schema
+        if schema is None:
+            raise TypeError("pass this query to a solve executor")
         with schema._lock:
-            results = []
-            for env in self._finalize(self._scan(schema)):
-                if self._selected:
-                    results.append(self._project(env, self._selected))
-                else:
-                    rows = tuple(env[table] for table in self._tables)
-                    results.append(rows[0] if len(rows) == 1 else rows)
-        yield from cast("list[R]", results)
+            results = list(self._results(self._scan(schema), self._tables))
+        yield from results
+
+    def _results(
+        self, envs: Iterable[dict[type, object]], models: Sequence[type]
+    ) -> Iterator[R]:
+        for env in self._finalize(envs):
+            if self._selected:
+                yield cast(R, self._project(env, self._selected))
+            else:
+                rows = tuple(env[model] for model in models)
+                yield cast(R, rows[0] if len(rows) == 1 else rows)
+
+    def _scan_rows(self, models: tuple[type, ...]) -> Iterator[dict[type, object]]:
+        for rows in product(*(source.rows for source in self._row_sources)):
+            env = dict(zip(models, rows))
+            if all(predicate.eval(env) for predicate in self._predicates):
+                yield env
 
     def update(self, **changes: object) -> int:
         """Apply the same checked edit to live rows selected by this query."""
-        schema = self._live_schema()
-        if len(self._tables) != 1 or self._selected:
+        schema = self._schema
+        if schema is None or len(self._tables) != 1 or self._selected:
             raise TypeError("update() requires one live table without projection")
         with schema._lock:
             rows = (cast("Table", env[self._tables[0]]) for env in self._finalize(self._scan(schema)))
             return schema.update(dict.fromkeys(rows, changes))
-
-    def _live_schema(self) -> Schema:
-        if self._schema is None:
-            raise TypeError("pass this query to a solve executor")
-        return self._schema
 
     def _scan(self, schema: Schema) -> Iterator[dict[type, object]]:
         planner = Planner(schema)
@@ -375,4 +420,4 @@ class Query(Iterable[R]):
             yield from results
 
 
-__all__ = ["Query", "Result"]
+__all__ = ["Query", "Result", "RowSource"]

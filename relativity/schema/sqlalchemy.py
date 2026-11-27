@@ -1,28 +1,53 @@
 """Experimental bindings for scalar fields on existing SQLAlchemy models."""
 
-from dataclasses import dataclass, fields as record_fields
+from dataclasses import dataclass, fields as record_fields, is_dataclass
+from typing import Generic, Iterable, TypeVar, cast
 
 from sqlalchemy import and_, inspect, not_, or_
+from sqlalchemy.orm import InstrumentedAttribute
 
 from .evaluator import Evaluator
 from .expr import And, Column, Eq, Expr, InRange, Not, Or
+from .query import RowSource
 from .schema import Model, Table
 
 
+T = TypeVar("T")
+Value = TypeVar("Value")
+
+
 @dataclass(frozen=True)
-class Mirror:
-    mapped: type
+class Mirror(Generic[T]):
+    mapped: type[T]
     fields: type[Model] | type[Table]
+
+    def column(self, attribute: InstrumentedAttribute[Value]) -> Column[Value]:
+        """Resolve a scalar SQLAlchemy attribute while keeping its value type."""
+        if getattr(self.mapped, attribute.key, None) is not attribute:
+            raise ValueError("attribute is outside this mirror")
+        column = getattr(self.fields, attribute.key, None)
+        if not isinstance(column, Column):
+            raise ValueError("attribute is not a mirrored scalar column")
+        return cast(Column[Value], column)
+
+    def source(self, rows: Iterable[T]) -> RowSource[T]:
+        """Bind existing ORM objects for a local Relativity query."""
+        records = tuple(rows)
+        if any(not isinstance(record, self.mapped) for record in records):
+            raise TypeError(f"expected instances of {self.mapped.__name__}")
+        return RowSource(self.fields, records)
 
     def predicate(self, expr: Expr):
         """Translate a predicate for use in a SQLAlchemy WHERE clause."""
         return _sql.evaluate(expr, self)
 
 
-def mirror(mapped: type, *, fields: type[Model] | type[Table] | None = None) -> Mirror:
+def mirror(mapped: type[T], *, fields: type[Model] | type[Table] | None = None) -> Mirror[T]:
     """Reflect scalar attributes or bind an existing Relativity model by name."""
     mapped_fields = inspect(mapped).column_attrs
     if fields is not None:
+        if not is_dataclass(fields):
+            raise TypeError("mirror fields must be a declared Relativity model or table")
         missing = {item.name for item in record_fields(fields)} - set(mapped_fields.keys())
         if missing:
             raise ValueError(f"unmapped fields: {', '.join(sorted(missing))}")
@@ -30,10 +55,12 @@ def mirror(mapped: type, *, fields: type[Model] | type[Table] | None = None) -> 
 
     annotations = {}
     for prop in mapped_fields:
+        column = prop.columns[0]
         try:
-            annotations[prop.key] = prop.columns[0].type.python_type
+            native_type = column.type.python_type
         except NotImplementedError:
-            annotations[prop.key] = object
+            native_type = object
+        annotations[prop.key] = native_type | None if getattr(column, "nullable", False) else native_type
     fields = type(mapped.__name__, (Model,), {"__annotations__": annotations})
     return Mirror(mapped, fields)
 
@@ -68,11 +95,13 @@ def _range(node: InRange, binding: Mirror):
     return and_(*conditions)
 
 
-@_sql.handles(And)
-@_sql.handles(Or)
 def _combine(node: And | Or, binding: Mirror):
     combine = and_ if isinstance(node, And) else or_
     return combine(_sql.evaluate(node.left, binding), _sql.evaluate(node.right, binding))
+
+
+_sql.handles(And)(_combine)
+_sql.handles(Or)(_combine)
 
 
 @_sql.handles(Not)

@@ -33,7 +33,7 @@ From the repository root, install the optional test dependencies and run them
 with::
 
     pip install -e ".[sqlalchemy,ortools]" pytest
-    python -m pytest relativity/tests/test_adapter_examples.py relativity/tests/test_cloud_logging.py
+    python -m pytest relativity/tests/test_adapter_examples.py relativity/tests/test_cloud_logging.py relativity/tests/test_sqlalchemy_sources.py
 
 Choosing an extension point
 ---------------------------
@@ -98,12 +98,13 @@ datetimes, and whole-second durations. The booking example uses prebuilt
 availability inputs and application-defined booking rules. Calendar loading
 and recurrence planning belong to the calling application.
 
-The SQLAlchemy mirror currently translates scalar predicates for a caller's
-SQLAlchemy statement. The logging adapter renders filters over present scalar
-fields. Both consume expressions. The caller still owns query execution and
-result handling for those backends. The authorization evaluator remains an
-example. It owns permission-specific short-circuiting, denial reasons, and
-request-local caching. Its subtree delegation is explicit.
+The SQLAlchemy mirror translates scalar predicates for a caller's SQLAlchemy
+statement and can supply rows for a local query over ORM instances. The
+logging adapter renders filters over present scalar fields. The caller owns
+execution and result handling for remote SQL and log requests. The
+authorization evaluator remains an example. It owns permission-specific
+short-circuiting, denial reasons, and request-local caching. Its subtree
+delegation is explicit.
 
 Running a query
 ---------------
@@ -120,6 +121,29 @@ provide typed access through ``value(column)``::
         .select(Parcel.shelf, Parcel.name)
     )
     names = [row.value(Parcel.name) for row in rows]
+
+With ``relativity[sqlalchemy]``, bind existing ORM objects to the same query
+builder. The mirror infers scalar fields from the mapped class and
+``column(...)`` preserves the value type of a SQLAlchemy attribute::
+
+    from relativity.schema import Query
+    from relativity.schema.sqlalchemy import mirror
+
+    reservations = mirror(Reservation)
+    accounts = mirror(Account)
+    actor_id = accounts.column(Account.id)
+    renter = reservations.column(Reservation.renter_id)
+    host = reservations.column(Reservation.host_id)
+    guest = reservations.column(Reservation.guest_id)
+    parties = Query.from_rows(
+        reservations.source(request_targets),
+        accounts.source([actor]),
+    ).where((renter == actor_id) | (host == actor_id) | (guest == actor_id))
+    is_party = next(iter(parties), None) is not None
+
+The sources hold references to the supplied objects and scan only those
+objects. An empty target source produces no matches. Scans use normal ORM
+attribute access. The query can also order, group, or project the matches.
 
 Install the solver dependency with ``pip install "relativity[ortools]"``, or use
 the editable-install command above when working from a checkout. The booking
