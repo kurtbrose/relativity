@@ -45,6 +45,23 @@ class Ref(Generic[T]):
     """Legacy annotation for a field whose value is a direct row reference."""
 
 
+def _declare_columns(cls: type) -> set[str]:
+    dataclass(eq=False, frozen=True)(cls)
+    names = tuple(item.name for item in dataclasses.fields(cls))
+    for name in names:
+        setattr(cls, name, Column(cls, name))
+    return set(names)
+
+
+@dataclass_transform(frozen_default=True, eq_default=False)
+class Model:
+    """An annotated record and expression namespace with no backing table."""
+
+    def __init_subclass__(cls, **kwargs) -> None:
+        super().__init_subclass__(**kwargs)
+        _declare_columns(cls)
+
+
 @dataclass_transform()
 class Table:
     """Base class for tables whose stored rows support checked field assignment."""
@@ -58,9 +75,8 @@ class Table:
             schema = Table._schema_ctx
         if schema is None:  # pragma: no cover - defensive
             raise TypeError("schema.Table subclass without schema")
-        dataclass(eq=False, frozen=True)(cls)
+        field_names = _declare_columns(cls)
         frozen_setattr = cls.__setattr__
-        field_names = {item.name for item in dataclasses.fields(cls)}
 
         def set_field(row: Table, name: str, value: object) -> None:
             owner = row.__schema__
@@ -73,8 +89,6 @@ class Table:
         cls.__setattr__ = set_field
         cls.__schema__ = schema
         schema._tables.setdefault(cls, {})
-        for name in cls.__dataclass_fields__:
-            setattr(cls, name, Column(cls, name))
         Table._schema_ctx = None
 
 
@@ -428,4 +442,4 @@ def alias(table: type[Table]) -> type[Table]:
     return _Alias
 
 
-__all__ = ["Schema", "Table", "Ref", "alias"]
+__all__ = ["Model", "Schema", "Table", "Ref", "alias"]

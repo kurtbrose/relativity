@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, Mapping, Set
+from typing import Any, Dict, Mapping, Set, get_type_hints
 
 
 class Expr:
@@ -20,10 +20,15 @@ class Expr:
 
 @dataclass(frozen=True)
 class Column(Expr):
-    table: type["Table"]
+    table: type
     name: str
 
-    def __get__(self, inst: object | None, owner: type["Table"]) -> object:
+    @property
+    def value_type(self) -> object:
+        owner = getattr(self.table, "__table__", self.table)
+        return get_type_hints(owner)[self.name]
+
+    def __get__(self, inst: object | None, owner: type) -> object:
         if inst is None:
             return self
         return inst.__dict__[self.name]
