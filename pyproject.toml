@@ -21,6 +21,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+ortools = ["ortools>=9.15,<10"]
 sqlalchemy = ["SQLAlchemy>=2,<3"]
 
 [project.urls]

@@ -32,7 +32,7 @@ The examples use invented records, small domains, and local execution.
 From the repository root, install the optional test dependencies and run them
 with::
 
-    pip install -e ".[sqlalchemy]" ortools pytest
+    pip install -e ".[sqlalchemy,ortools]" pytest
     python -m pytest relativity/tests/test_adapter_examples.py relativity/tests/test_cloud_logging.py
 
 Choosing an extension point
@@ -76,9 +76,11 @@ All four paths reuse the expression nodes and operator definitions.
 The model layer also supplies the class-field versus instance-value
 descriptor behavior. The authorization example declares one domain-specific
 role node and keeps its exception and lookup semantics in its evaluator.
-The booking example uses shared datetime and duration operators and keeps
-variable binding, constraint lowering, optimization, and result decoding in
-its adapter. The SQLAlchemy example reflects field metadata and reuses the
+The booking example now delegates constraint lowering and native result
+decoding to the optional CP-SAT adapter. Its solver setup fell from 59 to 12
+nonblank lines, excluding the models, rule, imports, and test assertions.
+Booking still supplies the known input, decision bounds, objective, and
+result model. The SQLAlchemy example reflects field metadata and reuses the
 ORM's existing query and object lifecycle.
 
 The shared dispatcher is 36 physical lines. Moving the existing Cloud
@@ -89,8 +91,32 @@ feature-equivalent adapters, including any typed descriptors, operator
 methods, and expression containers those adapters would otherwise need.
 
 The current SQL mirror handles scalar fields and basic predicates, and leaves
-database null and collation semantics to SQL. The CP-SAT adapter is a tested
-example with whole-second UTC values. The logging adapter renders filters for present
-scalar fields and can be exercised without calling Cloud Logging. Subtree
+database null and collation semantics to SQL. The CP-SAT adapter handles basic
+linear constraints over integers, whole-second UTC datetimes, and whole-second
+durations. The logging adapter renders filters for present scalar fields and
+can be exercised without calling Cloud Logging. Subtree
 delegation is explicit, which lets the caller preserve evaluation order and
 keeps backend selection out of model declarations.
+
+Using the CP-SAT adapter
+------------------------
+
+Install the solver dependency with ``pip install "relativity[ortools]"``, or use
+the editable-install command above when working from a checkout. The booking
+example uses the following solver setup::
+
+    from relativity.schema.ortools import CpSatProblem
+
+    problem = CpSatProblem(inputs={Window: window})
+    problem.variable(Slot.start, earliest, latest)
+    problem.variable(Slot.end, earliest, latest)
+    problem.require(rule)
+    problem.minimize(Slot.start)
+    solution = problem.solve()
+    if solution is not None:
+        booking = Slot(solution.value(Slot.start), solution.value(Slot.end))
+
+An explicitly declared variable takes precedence over a bound input field.
+The adapter translates equality, ranges, conjunctions, and supported linear
+arithmetic. Unsupported nodes raise during translation. A result of ``None``
+means the constraints were infeasible.

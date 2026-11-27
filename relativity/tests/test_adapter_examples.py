@@ -8,7 +8,7 @@ from functools import cached_property
 import pytest
 
 from relativity.schema import (
-    Add, And, Column, Eq, Evaluator, Expr, Field, InRange, Model, Not, Or, Schema, Subtract,
+    And, Eq, Evaluator, Expr, Field, Model, Not, Or, Schema,
 )
 
 
@@ -88,7 +88,8 @@ def test_permission_adapter_preserves_lazy_loading_and_denial_order():
 
 
 def test_booking_adapter_binds_known_fields_and_solves_unknowns():
-    cp = pytest.importorskip("ortools.sat.python.cp_model")
+    pytest.importorskip("ortools.sat.python.cp_model")
+    from relativity.schema.ortools import CpSatProblem
 
     class Slot(Model):
         start: Field[datetime] = Field()
@@ -106,74 +107,19 @@ def test_booking_adapter_binds_known_fields_and_solves_unknowns():
         & (Slot.end - Slot.start >= timedelta(minutes=30))
     )
 
-    @dataclass
-    class Problem:
-        model: cp.CpModel
-        window: Window
-        variables: dict
-
-    solver = Evaluator[Problem]()
     epoch = datetime(2026, 11, 27, tzinfo=timezone.utc)
+    horizon = epoch + timedelta(days=1)
 
-    def lower(value, problem):
-        if isinstance(value, datetime):
-            if value.tzinfo is not timezone.utc:
-                raise ValueError("the booking example requires UTC timestamps")
-            value = value - epoch
-        if isinstance(value, timedelta):
-            if value.microseconds:
-                raise ValueError("the booking example uses whole seconds")
-            return value // timedelta(seconds=1)
-        return solver.evaluate(value, problem)
-
-    @solver.handles(Column)
-    def column(node, problem):
-        if node.table is Window:
-            return lower(node.eval({Window: problem.window}), problem)
-        return problem.variables[node]
-
-    @solver.handles(Add)
-    def add(node, problem):
-        return lower(node.left, problem) + lower(node.right, problem)
-
-    @solver.handles(Subtract)
-    def subtract(node, problem):
-        return lower(node.left, problem) - lower(node.right, problem)
-
-    @solver.handles(Eq)
-    def equal(node, problem):
-        problem.model.add(lower(node.left, problem) == lower(node.right, problem))
-
-    @solver.handles(InRange)
-    def range_(node, problem):
-        value = lower(node.col, problem)
-        if node.lo is not None:
-            limit = lower(node.lo, problem)
-            problem.model.add(value >= limit if node.lo_inc else value > limit)
-        if node.hi is not None:
-            limit = lower(node.hi, problem)
-            problem.model.add(value <= limit if node.hi_inc else value < limit)
-
-    @solver.handles(And)
-    def both(node, problem):
-        solver.evaluate(node.left, problem)
-        solver.evaluate(node.right, problem)
-
-    def earliest(window):
-        model = cp.CpModel()
-        start = model.new_int_var(0, 86_400, "start")
-        end = model.new_int_var(0, 86_400, "end")
-        solver.evaluate(rule, Problem(model, window, {Slot.start: start, Slot.end: end}))
-        model.minimize(start)
-        backend = cp.CpSolver()
-        status = backend.solve(model)
-        if status == cp.INFEASIBLE:
+    def earliest(window: Window) -> Slot | None:
+        problem = CpSatProblem(inputs={Window: window})
+        problem.variable(Slot.start, epoch, horizon)
+        problem.variable(Slot.end, epoch, horizon)
+        problem.require(rule)
+        problem.minimize(Slot.start)
+        solution = problem.solve()
+        if solution is None:
             return None
-        assert status == cp.OPTIMAL
-        return Slot(
-            epoch + timedelta(seconds=backend.value(start)),
-            epoch + timedelta(seconds=backend.value(end)),
-        )
+        return Slot(solution.value(Slot.start), solution.value(Slot.end))
 
     day = [epoch + timedelta(minutes=30 * step) for step in range(49)]
     duration = timedelta(minutes=90)

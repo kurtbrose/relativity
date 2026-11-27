@@ -1,0 +1,190 @@
+"""Optional CP-SAT lowering for integer and whole-second UTC expressions."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Mapping, TypeVar, cast
+
+from ortools.sat.python import cp_model
+
+from .evaluator import Evaluator
+from .expr import Add, And, Column, Eq, Expr, InRange, Subtract
+
+Scalar = int | datetime | timedelta
+T = TypeVar("T", bound=Scalar)
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_SECOND = timedelta(seconds=1)
+_Constraint = cp_model.BoundedLinearExpression | bool
+
+
+@dataclass(frozen=True)
+class _Term:
+    value: int | cp_model.LinearExpr
+    kind: type[Scalar]
+
+
+def _encode(value: Scalar) -> int:
+    if type(value) is int:
+        return value
+    if isinstance(value, datetime):
+        if value.tzinfo is not timezone.utc:
+            raise ValueError("CP-SAT timestamps must use timezone.utc")
+        value = value - _EPOCH
+    if isinstance(value, timedelta):
+        if value.microseconds:
+            raise ValueError("CP-SAT temporal values must use whole seconds")
+        return value // _SECOND
+    raise TypeError(f"unsupported CP-SAT scalar: {type(value).__name__}")
+
+
+@dataclass(frozen=True)
+class Solution:
+    _values: Mapping[Column[Any], Scalar]
+
+    def value(self, column: Column[T]) -> T:
+        """Read a decision variable in the column's declared Python type."""
+        return cast(T, self._values[column])
+
+
+class CpSatProblem:
+    """Bind concrete records and choose values for explicitly declared columns.
+
+    Supports linear arithmetic, equality, ranges, and conjunctions. Temporal
+    columns use whole-second UTC datetimes or whole-second timedeltas.
+    """
+
+    def __init__(self, *, inputs: Mapping[type, object] | None = None) -> None:
+        self._inputs = dict(inputs or {})
+        self._model = cp_model.CpModel()
+        self._variables: dict[Column[Any], cp_model.IntVar] = {}
+
+    def variable(self, column: Column[T], lower: T, upper: T) -> None:
+        """Declare an unknown, overriding any input value for this column."""
+        kind = column.value_type
+        if kind not in (int, datetime, timedelta) or type(lower) is not kind or type(upper) is not kind:
+            raise TypeError("CP-SAT variable bounds must match the column's scalar type")
+        if column in self._variables:
+            raise ValueError(f"column is already a variable: {column.table.__name__}.{column.name}")
+        lo, hi = _encode(lower), _encode(upper)
+        if lo > hi:
+            raise ValueError("CP-SAT variable lower bound exceeds its upper bound")
+        name = f"{column.table.__name__}.{column.name}"
+        self._variables[column] = self._model.new_int_var(lo, hi, name)
+
+    def require(self, *predicates: Expr[bool]) -> None:
+        """Add constraints after the entire batch has been translated."""
+        constraints = [
+            constraint
+            for predicate in predicates
+            for constraint in _predicates.evaluate(predicate, self)
+        ]
+        for constraint in constraints:
+            self._model.add(constraint)
+
+    def minimize(self, expression: Expr[int] | Expr[datetime] | Expr[timedelta]) -> None:
+        """Minimize an expression in its native units."""
+        self._model.minimize(self._lower(expression).value)
+
+    def solve(self) -> Solution | None:
+        """Return a solution with any requested optimum, or None if infeasible."""
+        solver = cp_model.CpSolver()
+        status = solver.solve(self._model)
+        if status == cp_model.INFEASIBLE:
+            return None
+        if status != cp_model.OPTIMAL:
+            raise RuntimeError(f"CP-SAT did not solve the problem: {solver.status_name(status)}")
+        values: dict[Column[Any], Scalar] = {}
+        for column, variable in self._variables.items():
+            value = solver.value(variable)
+            kind = column.value_type
+            if kind is datetime:
+                values[column] = _EPOCH + value * _SECOND
+            elif kind is timedelta:
+                values[column] = value * _SECOND
+            else:
+                values[column] = value
+        return Solution(values)
+
+    def _lower(self, value: object) -> _Term:
+        if isinstance(value, Expr):
+            return _scalars.evaluate(value, self)
+        kind = type(value)
+        if kind not in (int, datetime, timedelta):
+            raise TypeError(f"unsupported CP-SAT scalar: {kind.__name__}")
+        return _Term(_encode(cast(Scalar, value)), cast(type[Scalar], kind))
+
+
+_scalars = Evaluator[CpSatProblem]()
+_predicates = Evaluator[CpSatProblem]()
+
+
+@_scalars.handles(Column)
+def _column(node: Column[Any], problem: CpSatProblem) -> _Term:
+    if node in problem._variables:
+        return _Term(problem._variables[node], cast(type[Scalar], node.value_type))
+    if node.table in problem._inputs:
+        term = problem._lower(node.eval(problem._inputs))
+        if term.kind is not node.value_type:
+            raise TypeError(f"CP-SAT input does not match the declared type of {node.name}")
+        return term
+    raise ValueError(f"unbound CP-SAT column: {node.table.__name__}.{node.name}")
+
+
+_ADDITION = {
+    (int, int): int,
+    (datetime, timedelta): datetime,
+    (timedelta, datetime): datetime,
+    (timedelta, timedelta): timedelta,
+}
+_SUBTRACTION = {
+    (int, int): int,
+    (datetime, datetime): timedelta,
+    (datetime, timedelta): datetime,
+    (timedelta, timedelta): timedelta,
+}
+
+
+def _arithmetic(node: Add[Any] | Subtract[Any], problem: CpSatProblem) -> _Term:
+    left, right = problem._lower(node.left), problem._lower(node.right)
+    add = isinstance(node, Add)
+    result = (_ADDITION if add else _SUBTRACTION).get((left.kind, right.kind))
+    if result is None:
+        raise TypeError("unsupported CP-SAT arithmetic operand types")
+    value = left.value + right.value if add else left.value - right.value
+    return _Term(value, result)
+
+
+_scalars.handles(Add)(_arithmetic)
+_scalars.handles(Subtract)(_arithmetic)
+
+
+def _matching_bound(term: _Term, value: object, problem: CpSatProblem) -> int | cp_model.LinearExpr:
+    bound = problem._lower(value)
+    if term.kind is not bound.kind:
+        raise TypeError("CP-SAT comparison requires operands of the same type")
+    return bound.value
+
+
+@_predicates.handles(Eq)
+def _equal(node: Eq, problem: CpSatProblem) -> list[_Constraint]:
+    left = problem._lower(node.left)
+    return [left.value == _matching_bound(left, node.right, problem)]
+
+
+@_predicates.handles(InRange)
+def _range(node: InRange, problem: CpSatProblem) -> list[_Constraint]:
+    term = problem._lower(node.col)
+    constraints: list[_Constraint] = []
+    if node.lo is not None:
+        bound = _matching_bound(term, node.lo, problem)
+        constraints.append(term.value >= bound if node.lo_inc else term.value > bound)
+    if node.hi is not None:
+        bound = _matching_bound(term, node.hi, problem)
+        constraints.append(term.value <= bound if node.hi_inc else term.value < bound)
+    return constraints
+
+
+@_predicates.handles(And)
+def _both(node: And, problem: CpSatProblem) -> list[_Constraint]:
+    return _predicates.evaluate(node.left, problem) + _predicates.evaluate(node.right, problem)
