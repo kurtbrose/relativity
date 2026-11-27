@@ -1,0 +1,80 @@
+Expression adapter experiments
+==============================
+
+A Relativity expression describes an operation over named fields or other
+expressions. An evaluator decides how to perform that operation. A field can
+belong to an annotated model with no storage, a live Relativity table, or a
+model mirrored from SQLAlchemy.
+
+Four examples
+-------------
+
+* **Log search.** A timestamp window and request identifier form one predicate.
+  Python evaluates it over native records. A Cloud Logging evaluator renders
+  the same tree using explicitly mapped field paths.
+* **Booking.** A window and duration are inputs. Start and end are unknown
+  integer hours. The test adds a small sum expression and lowers it to CP-SAT
+  along with Relativity comparisons and conjunctions. Python enumeration
+  verifies that the same predicate yields the same earliest feasible booking
+  and recognizes an infeasible window.
+* **Authorization.** A model-field test composes with a custom role check.
+  The authorization evaluator short-circuits and shares a lazy role lookup
+  across branches. A denial retains the last attempted branch's reason.
+  Unexpected loader failures propagate.
+* **Relational fake.** One predicate finds parcel records in a Relativity
+  schema and in an in-memory SQLite database through SQLAlchemy. The mirror
+  can reflect scalar fields or map an existing Relativity declaration by
+  name. A composed local check can explicitly delegate an existence test to
+  SQL, and the test verifies that an earlier successful branch avoids the
+  database call.
+
+The examples use invented records, small domains, and local execution.
+From the repository root, install the optional test dependencies and run them
+with::
+
+    pip install -e ".[sqlalchemy]" ortools pytest
+    python -m pytest relativity/tests/test_adapter_examples.py relativity/tests/test_cloud_logging.py
+
+Choosing an extension point
+---------------------------
+
+``Model`` supplies named fields and declared types. A binding says where those
+fields come from. A Python evaluator can read a record. A SQL evaluator can
+look up a mapped attribute. A solver evaluator can read a bound input or
+return a native decision variable. The field itself carries no choice of
+execution engine.
+
+``Evaluator`` lets an adapter register handlers for the node types it
+supports. It passes the execution context through to handlers. A handler
+chooses which children to evaluate, which context to give them, and whether
+to delegate a subtree. Unhandled expression nodes raise an error. Ordinary
+literal values pass through. For example, an authorization evaluator can own
+the Boolean operators and call the SQL adapter only when it encounters an
+existence-check node. Its lazy loaders belong to the request context, so two
+checks can share a lookup without turning it into a global cache.
+
+How much boilerplate moved
+---------------------------
+
+All four paths reuse the expression nodes and operator definitions.
+The model layer also supplies the class-field versus instance-value
+descriptor behavior. The authorization example declares one domain-specific
+role node and keeps its exception and lookup semantics in its evaluator.
+The booking example declares one domain-specific sum node and keeps variable
+binding, constraint lowering, optimization, and result decoding in its
+adapter. The SQLAlchemy example reflects field metadata and reuses the
+ORM's existing query and object lifecycle.
+
+The shared dispatcher is 36 physical lines. Moving the existing Cloud
+Logging renderer onto it grew that adapter from 64 to 84 lines. That is a cost
+of separating its handlers, so the experiment has demonstrated reuse but
+has yet to demonstrate a net reduction for logging. Measure that against
+feature-equivalent adapters, including any typed descriptors, operator
+methods, and expression containers those adapters would otherwise need.
+
+The current SQL mirror handles scalar fields and basic predicates, and leaves
+database null and collation semantics to SQL. The CP-SAT adapter is a tested
+example with integer hours. The logging adapter renders filters for present
+scalar fields and can be exercised without calling Cloud Logging. Subtree
+delegation is explicit, which lets the caller preserve evaluation order and
+keeps backend selection out of model declarations.

@@ -20,6 +20,9 @@ classifiers = [
     "Programming Language :: Python :: Implementation :: PyPy",
 ]
 
+[project.optional-dependencies]
+sqlalchemy = ["SQLAlchemy>=2,<3"]
+
 [project.urls]
 Homepage = "https://github.com/kurtbrose/relativity"
 Documentation = "https://relativity.readthedocs.io"
