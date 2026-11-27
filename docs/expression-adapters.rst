@@ -145,6 +145,15 @@ The sources hold references to the supplied objects and scan only those
 objects. An empty target source produces no matches. Scans use normal ORM
 attribute access. The query can also order, group, or project the matches.
 
+The authorization comparison measures a policy with one required reservation
+target. The type-keyed target bag and party check use 14 nonblank lines.
+The query version also uses 14, including mirror setup and validation of
+missing or duplicate reservation targets. Both share 15 lines for the
+request context and policy, including the lazy membership lookup. The test
+checks the same decisions, denial message, and membership lookup counts.
+This example shows how to reuse a relational predicate, with equal amounts
+of application code for the single-policy comparison.
+
 Install the solver dependency with ``pip install "relativity[ortools]"``, or use
 the editable-install command above when working from a checkout. The booking
 example gives either executor the same request::

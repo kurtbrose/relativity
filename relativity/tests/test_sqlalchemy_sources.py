@@ -1,4 +1,6 @@
-from typing import TYPE_CHECKING
+from dataclasses import dataclass
+from functools import cached_property
+from typing import TYPE_CHECKING, Callable, TypeVar, cast
 
 import pytest
 
@@ -96,3 +98,94 @@ def test_row_source_keeps_original_objects_and_checks_model_type():
         source.source([Account(id=10)])  # type: ignore[list-item]
     with pytest.raises(ValueError, match="outside this mirror"):
         source.column(Account.id)
+
+
+T = TypeVar("T")
+
+
+class _Targets:
+    def __init__(self, rows: tuple[object, ...]):
+        self.rows: dict[type, object] = {}
+        for row in rows:
+            if type(row) in self.rows:
+                raise ValueError("duplicate target")
+            self.rows[type(row)] = row
+
+    def get(self, model: type[T]) -> T:
+        if model not in self.rows:
+            raise ValueError("missing target")
+        return cast(T, self.rows[model])
+
+
+def _party_using_bag(actor: Account, targets: tuple[object, ...]) -> bool:
+    reservation = _Targets(targets).get(Reservation)
+    return actor.id in (reservation.renter_id, reservation.host_id, reservation.guest_id)
+
+
+def _party_query():
+    accounts, reservations = mirror(Account), mirror(Reservation)
+    actor_id = accounts.column(Account.id)
+    renter = reservations.column(Reservation.renter_id)
+    host = reservations.column(Reservation.host_id)
+    guest = reservations.column(Reservation.guest_id)
+    rule = (renter == actor_id) | (host == actor_id) | (guest == actor_id)
+
+    def matches(actor: Account, targets: tuple[object, ...]) -> bool:
+        rows = tuple(row for row in targets if type(row) is Reservation)
+        if len(rows) != 1:
+            raise ValueError("duplicate target" if rows else "missing target")
+        query = Query.from_rows(reservations.source(rows), accounts.source([actor]))
+        return next(iter(query.where(rule)), None) is not None
+
+    return matches
+
+
+_party_using_query = _party_query()
+
+
+@dataclass
+class _Request:
+    actor: Account
+    targets: tuple[object, ...]
+    operator: bool
+    load_admin_membership: Callable[[], bool]
+
+    @cached_property
+    def admin_membership(self) -> bool:
+        return self.load_admin_membership()
+
+
+def _authorize(
+    request: _Request, is_party: Callable[[Account, tuple[object, ...]], bool]
+) -> None:
+    if request.operator or is_party(request.actor, request.targets) or request.admin_membership:
+        return
+    raise PermissionError("Only a party or admin may view the reservation")
+
+
+@pytest.mark.parametrize("is_party", [_party_using_bag, _party_using_query], ids=["bag", "query"])
+def test_auth_boilerplate_comparison_preserves_decisions_and_lookup_cost(is_party):
+    actor = Account(id=10)
+    party = Reservation(id=1, renter_id=20, host_id=21, guest_id=10)
+    unrelated = Reservation(id=2, renter_id=20, host_id=21)
+    calls = []
+
+    def load_admin():
+        calls.append("membership")
+        return True
+
+    _authorize(_Request(actor, (unrelated,), True, load_admin), is_party)
+    _authorize(_Request(actor, (party,), False, load_admin), is_party)
+    assert calls == []
+
+    request = _Request(actor, (unrelated,), False, load_admin)
+    _authorize(request, is_party)
+    _authorize(request, is_party)
+    assert calls == ["membership"]
+
+    with pytest.raises(PermissionError, match="Only a party or admin"):
+        _authorize(_Request(actor, (unrelated,), False, lambda: False), is_party)
+    for targets, message in [((), "missing target"), ((party, unrelated), "duplicate target")]:
+        with pytest.raises(ValueError, match=message):
+            _authorize(_Request(actor, targets, False, load_admin), is_party)
+    assert calls == ["membership"]
