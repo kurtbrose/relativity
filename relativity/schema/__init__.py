@@ -1,5 +1,5 @@
-from .schema import Field, Model, Schema, Table, Ref, alias
-from .expr import Add, Subtract, Expr, Column, Tuple, Eq, InRange, And, Or, Not, Order
+from .schema import field, Model, Schema, Table, Ref, alias
+from .expr import Add, Subtract, Expr, Column, Tuple, Eq, InRange, And, Or, Not, Order, Mapped
 from .evaluator import Evaluator
 from .index import Index, OrderedIndex
 from .query import Query, Result
@@ -7,7 +7,8 @@ from .solve import Domain, solve_python
 
 __all__ = [
     "Model",
-    "Field",
+    "Mapped",
+    "field",
     "Schema",
     "Table",
     "Ref",

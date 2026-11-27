@@ -44,21 +44,24 @@ look up a mapped attribute. A solver evaluator can read a bound input or
 return a native decision variable. The field itself carries no choice of
 execution engine.
 
-Declare a field as ``Field[T]`` when a type checker needs to distinguish
+Declare a field as ``Mapped[T]`` when a type checker needs to distinguish
 class access from instance access::
 
     from datetime import datetime
 
-    from relativity.schema import Field, Model
+    from relativity.schema import Mapped, Model, field
 
     class LogRecord(Model):
-        timestamp: Field[datetime] = Field()
-        request_id: Field[str] = Field(default="unknown")
+        timestamp: Mapped[datetime]
+        request_id: Mapped[str] = field(default="unknown")
 
 ``LogRecord.timestamp`` is a ``Column[datetime]``. On an instance,
 ``record.timestamp`` is a ``datetime``. A timestamp ordering comparison
 requires a datetime operand or another timestamp column and produces a
 boolean expression. Python equality accepts a broad operand type.
+The annotation supplies this access contract. Use the optional declaration
+helper when configuring a default. Both paths install the same runtime
+column descriptor.
 
 ``Evaluator`` lets an adapter register handlers for the node types it
 supports. It passes the execution context through to handlers. A handler
@@ -89,13 +92,18 @@ has yet to demonstrate a net reduction for logging. Measure that against
 feature-equivalent adapters, including any typed descriptors, operator
 methods, and expression containers those adapters would otherwise need.
 
-The current SQL mirror handles scalar fields and basic predicates, and leaves
-database null and collation semantics to SQL. The CP-SAT adapter handles basic
-linear constraints over integers, whole-second UTC datetimes, and whole-second
-durations. The logging adapter renders filters for present scalar fields and
-can be exercised without calling Cloud Logging. Subtree
-delegation is explicit, which lets the caller preserve evaluation order and
-keeps backend selection out of model declarations.
+The live store, Python enumerator, and CP-SAT adapter execute the shared
+query. CP-SAT covers basic linear constraints over integers, whole-second UTC
+datetimes, and whole-second durations. The booking example uses prebuilt
+availability inputs and application-defined booking rules. Calendar loading
+and recurrence planning belong to the calling application.
+
+The SQLAlchemy mirror currently translates scalar predicates for a caller's
+SQLAlchemy statement. The logging adapter renders filters over present scalar
+fields. Both consume expressions. The caller still owns query execution and
+result handling for those backends. The authorization evaluator remains an
+example. It owns permission-specific short-circuiting, denial reasons, and
+request-local caching. Its subtree delegation is explicit.
 
 Running a query
 ---------------

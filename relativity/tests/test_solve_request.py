@@ -2,13 +2,13 @@ from collections.abc import Callable
 
 import pytest
 
-from relativity.schema import Domain, Field, Model, Result, Query, solve_python
+from relativity.schema import Domain, Mapped, Model, Query, Result, field, solve_python
 
 
 class Batch(Model):
-    count: Field[int] = Field()
-    label: Field[str] = Field()
-    reserve: Field[int] = Field(default=0)
+    count: Mapped[int]
+    label: Mapped[str]
+    reserve: Mapped[int] = field(default=0)
 
 
 def test_python_solves_on_the_declared_grid_and_projects_bound_fields():

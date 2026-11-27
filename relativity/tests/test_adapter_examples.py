@@ -8,7 +8,7 @@ from functools import cached_property
 import pytest
 
 from relativity.schema import (
-    And, Domain, Eq, Evaluator, Expr, Field, Model, Not, Or, Query, Result, Schema, solve_python,
+    And, Domain, Eq, Evaluator, Expr, Mapped, Model, Not, Or, Query, Result, Schema, solve_python,
 )
 
 
@@ -92,18 +92,18 @@ def test_booking_adapter_binds_known_fields_and_solves_unknowns():
     from relativity.schema.ortools import solve as solve_ortools
 
     class Slot(Model):
-        start: Field[datetime] = Field()
-        end: Field[datetime] = Field()
+        start: Mapped[datetime]
+        end: Mapped[datetime]
 
     class Window(Model):
-        start: Field[datetime] = Field()
-        end: Field[datetime] = Field()
-        duration: Field[timedelta] = Field()
+        start: Mapped[datetime]
+        end: Mapped[datetime]
+        duration: Mapped[timedelta]
 
     class Spot(Model):
-        name: Field[str] = Field()
-        garage: Field[str] = Field()
-        priority: Field[int] = Field()
+        name: Mapped[str]
+        garage: Mapped[str]
+        priority: Mapped[int]
 
     rule = (
         (Slot.start >= Window.start)

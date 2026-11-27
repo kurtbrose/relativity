@@ -3,14 +3,14 @@ from __future__ import annotations
 import dataclasses
 from contextlib import contextmanager
 from copy import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field as dataclass_field
 from functools import wraps
 from bisect import bisect_right
 from threading import RLock
 from types import UnionType
 from typing import (
-    TYPE_CHECKING, ClassVar, Generic, Iterator, Mapping, TypeVar, Union, get_args, get_origin,
-    get_type_hints, overload,
+    TYPE_CHECKING, ClassVar, ForwardRef, Generic, Iterator, Mapping, TypeVar, Union, get_args, get_origin,
+    cast, get_type_hints,
 )
 
 if TYPE_CHECKING:
@@ -30,7 +30,7 @@ else:
 
 
 from ._util import _dict_field
-from .expr import Expr, Column, Tuple, _ProposedEnv, _tables_in_expr
+from .expr import Expr, Column, Mapped, Tuple, _ProposedEnv, _native_type, _tables_in_expr
 from .index import Index, OrderedIndex, index_key
 
 T = TypeVar("T")
@@ -48,57 +48,26 @@ class Ref(Generic[T]):
     """Legacy annotation for a field whose value is a direct row reference."""
 
 
-class Field(Generic[T]):
-    """Declare a field with typed expression access on the class."""
-
-    @overload
-    def __init__(self) -> None: ...
-    @overload
-    def __init__(self, *, default: T) -> None: ...
-
-    def __init__(self, *, default: object = dataclasses.MISSING) -> None:
-        self.default = default
-        self._column: Column[T]
-
-    def __set_name__(self, owner: type, name: str) -> None:
-        self._column = Column(owner, name)
-
-    @overload
-    def __get__(self, instance: None, owner: type) -> Column[T]: ...
-    @overload
-    def __get__(self, instance: Model | Table, owner: type) -> T: ...
-
-    def __get__(self, instance: Model | Table | None, owner: type) -> Column[T] | T:
-        return self._column.__get__(instance, owner)
-
-    def __set__(self, instance: object, value: T) -> None:
-        instance.__dict__[self._column.name] = value
+def field(*, default: T) -> Mapped[T]:
+    """Configure the default for a mapped model attribute."""
+    return cast("Mapped[T]", dataclass_field(default=default))
 
 
 def _declare_columns(cls: type) -> set[str]:
-    declared = {name: value for name, value in vars(cls).items() if isinstance(value, Field)}
-    if declared:
-        annotations = dict(vars(cls).get("__annotations__", {}))
-        resolved = (
-            get_type_hints(cls)
-            if any(isinstance(annotations.get(name), str) for name in declared)
-            else annotations
-        )
-        for name, descriptor in declared.items():
-            annotation = resolved.get(name)
-            if get_origin(annotation) is not Field:
-                raise TypeError(f"{cls.__name__}.{name} requires a Field[T] annotation")
-            annotations[name] = get_args(annotation)[0]
-            setattr(cls, name, field(default=descriptor.default))
-        cls.__annotations__ = annotations
+    for name in vars(cls).get("__annotations__", ()):
+        inherited = getattr(cls, name, None)
+        if name not in vars(cls) and isinstance(inherited, Column):
+            # The class descriptor hides the inherited dataclass default.
+            original = next(item for item in dataclasses.fields(inherited.table) if item.name == name)
+            setattr(cls, name, copy(original))
     dataclass(eq=False, frozen=True)(cls)
     names = tuple(item.name for item in dataclasses.fields(cls))
     for name in names:
-        setattr(cls, name, declared.get(name) or Column(cls, name))
+        setattr(cls, name, Column(cls, name))
     return set(names)
 
 
-@dataclass_transform(frozen_default=True, eq_default=False, field_specifiers=(Field,))
+@dataclass_transform(frozen_default=True, eq_default=False, field_specifiers=(field,))
 class Model:
     """An annotated record and expression namespace with no backing table."""
 
@@ -107,7 +76,7 @@ class Model:
         _declare_columns(cls)
 
 
-@dataclass_transform(field_specifiers=(Field,))
+@dataclass_transform(field_specifiers=(field,))
 class Table:
     """Base class for tables whose stored rows support checked field assignment."""
 
@@ -173,8 +142,8 @@ class _Transaction:
 class Schema:
     _tables: dict[type[Table], dict[Table, None]] = _dict_field()
     _indices: dict[Expr, Index] = _dict_field()
-    _lock: RLock = field(default_factory=RLock, init=False, compare=False)
-    _update_checks: list[tuple[type[Table], Expr, str]] = field(
+    _lock: RLock = dataclass_field(default_factory=RLock, init=False, compare=False)
+    _update_checks: list[tuple[type[Table], Expr, str]] = dataclass_field(
         default_factory=list, init=False, compare=False
     )
 
@@ -203,11 +172,12 @@ class Schema:
 
     def _reference_fields(self, table: type[Table]):
         annotations = table.__dict__.get("__annotations__", {})
-        if any(isinstance(typ, str) for typ in annotations.values()):
+        if any(isinstance(_native_type(typ), (str, ForwardRef)) for typ in annotations.values()):
             localns = {cls.__name__: cls for cls in self._tables}
             localns[table.__name__] = table
             annotations = get_type_hints(table, localns=localns)
         for name, typ in annotations.items():
+            typ = _native_type(typ)
             nullable = False
             if get_origin(typ) in (Union, UnionType):
                 args = get_args(typ)
@@ -487,4 +457,4 @@ def alias(table: type[Table]) -> type[Table]:
     return _Alias
 
 
-__all__ = ["Field", "Model", "Schema", "Table", "Ref", "alias"]
+__all__ = ["field", "Model", "Schema", "Table", "Ref", "alias"]

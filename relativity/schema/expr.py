@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields, is_dataclass
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any, Dict, Generic, Iterator, Mapping, Set, TypeVar, get_type_hints, overload
+from typing import (
+    TYPE_CHECKING, Any, Dict, Generic, Iterator, Mapping, Protocol, Set, TypeVar, get_args,
+    get_origin, get_type_hints, overload,
+)
 
 if TYPE_CHECKING:
     from .schema import Model, Table
@@ -10,6 +13,21 @@ if TYPE_CHECKING:
 
 T = TypeVar("T")
 U = TypeVar("U")
+
+
+class Mapped(Protocol[T]):
+    """Type contract for a model attribute with class and instance access."""
+
+    @overload
+    def __get__(self, instance: None, owner: type) -> Column[T]: ...
+    @overload
+    def __get__(self, instance: Model | Table, owner: type) -> T: ...
+
+    def __set__(self, instance: Model | Table, value: T) -> None: ...
+
+
+def _native_type(annotation: object) -> object:
+    return get_args(annotation)[0] if get_origin(annotation) is Mapped else annotation
 
 
 class Expr(Generic[T]):
@@ -83,7 +101,8 @@ class Column(_Scalar[T]):
     @property
     def value_type(self) -> object:
         owner = getattr(self.table, "__table__", self.table)
-        return get_type_hints(owner)[self.name]
+        localns = {**vars(owner), owner.__name__: owner}
+        return _native_type(get_type_hints(owner, localns=localns)[self.name])
 
     @overload
     def __get__(self, inst: None, owner: type) -> Column[T]: ...
@@ -299,6 +318,7 @@ class Not(Expr[bool]):
 
 __all__ = [
     "Expr",
+    "Mapped",
     "Order",
     "Column",
     "Add",

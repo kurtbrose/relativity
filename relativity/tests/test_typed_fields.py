@@ -1,7 +1,9 @@
+from __future__ import annotations
+
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
-from relativity.schema import Add, Column, Field, InRange, Model, Order, Subtract
+from relativity.schema import Add, Column, InRange, Mapped, Model, Order, Subtract, field
 from relativity.schema.cloud_logging import render_filter
 
 if TYPE_CHECKING:
@@ -9,8 +11,8 @@ if TYPE_CHECKING:
 
 
 class SearchRecord(Model):
-    timestamp: Field[datetime] = Field()
-    request_id: Field[str] = Field(default="unknown")
+    timestamp: Mapped[datetime]
+    request_id: Mapped[str] = field(default="unknown")
 
 
 def test_typed_fields_share_the_existing_expression_nodes() -> None:
@@ -36,9 +38,22 @@ def test_typed_fields_share_the_existing_expression_nodes() -> None:
     )
 
 
+def test_mapped_subclass_redeclares_a_required_field_and_inherits_defaults() -> None:
+    class ExtendedRecord(SearchRecord):
+        timestamp: Mapped[datetime]
+        source: Mapped[str] = field(default="test")
+
+    start = datetime(2026, 11, 27, tzinfo=timezone.utc)
+    record = ExtendedRecord(timestamp=start)
+    assert record.timestamp == start
+    assert record.request_id == "unknown"
+    assert record.source == "test"
+    assert ExtendedRecord.timestamp.table is ExtendedRecord
+
+
 class Timing(Model):
-    start: Field[datetime] = Field()
-    duration: Field[timedelta] = Field()
+    start: Mapped[datetime]
+    duration: Mapped[timedelta]
 
 
 def test_datetime_arithmetic_retains_result_types() -> None:

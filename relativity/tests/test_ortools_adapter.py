@@ -2,15 +2,15 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from relativity.schema import Field, Model
+from relativity.schema import Mapped, Model
 
 pytest.importorskip("ortools.sat.python.cp_model")
 from relativity.schema.ortools import _CpSatProblem
 
 
 class Job(Model):
-    start: Field[datetime] = Field()
-    duration: Field[timedelta] = Field()
+    start: Mapped[datetime]
+    duration: Mapped[timedelta]
 
 
 def test_solving_for_a_duration_returns_its_native_type():
@@ -26,7 +26,7 @@ def test_solving_for_a_duration_returns_its_native_type():
 
 def test_unsupported_predicate_does_not_install_a_partial_batch():
     class Choice(Model):
-        count: Field[int] = Field()
+        count: Mapped[int]
 
     problem = _CpSatProblem()
     problem.variable(Choice.count, 0, 5)
