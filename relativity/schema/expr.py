@@ -1,58 +1,159 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Dict, Set
+from dataclasses import dataclass, fields, is_dataclass
+from datetime import datetime, timedelta
+from typing import (
+    TYPE_CHECKING, Any, Dict, Generic, Iterator, Mapping, Protocol, Set, TypeVar, get_args,
+    get_origin, get_type_hints, overload,
+)
+
+if TYPE_CHECKING:
+    from .schema import Model, Table
 
 
-class Expr:
-    def __and__(self, other: "Expr") -> "Expr":
+T = TypeVar("T")
+U = TypeVar("U")
+
+
+class Mapped(Protocol[T]):
+    """Type contract for a model attribute with class and instance access."""
+
+    @overload
+    def __get__(self, instance: None, owner: type) -> Column[T]: ...
+    @overload
+    def __get__(self, instance: Model | Table, owner: type) -> T: ...
+
+    def __set__(self, instance: Model | Table, value: T) -> None: ...
+
+
+def _native_type(annotation: object) -> object:
+    return get_args(annotation)[0] if get_origin(annotation) is Mapped else annotation
+
+
+class Expr(Generic[T]):
+    def __and__(self: Expr[bool], other: Expr[bool]) -> And:
         return And(self, other)
 
-    def __or__(self, other: "Expr") -> "Expr":
+    def __or__(self: Expr[bool], other: Expr[bool]) -> Or:
         return Or(self, other)
 
-    def __invert__(self) -> "Expr":
+    def __invert__(self: Expr[bool]) -> Not:
         return Not(self)
 
-    def eval(self, env: Dict[type[object], object]) -> Any:  # pragma: no cover - abstract
+    def asc(self) -> Order[T]:
+        return Order(self)
+
+    def desc(self) -> Order[T]:
+        return Order(self, descending=True)
+
+    def eval(self, env: Dict[type[object], object]) -> T:  # pragma: no cover - abstract
         raise NotImplementedError
 
 
 @dataclass(frozen=True)
-class Column(Expr):
-    table: type["Table"]
+class Order(Generic[T]):
+    expr: Expr[T]
+    descending: bool = False
+
+
+class _Scalar(Expr[T]):
+    def __eq__(self, other: object) -> "Eq":  # type: ignore[override]
+        return Eq(self, other)
+
+    def __lt__(self, other: T | Expr[T]) -> InRange:
+        return InRange(self, None, False, other, False)
+
+    def __le__(self, other: T | Expr[T]) -> InRange:
+        return InRange(self, None, False, other, True)
+
+    def __gt__(self, other: T | Expr[T]) -> InRange:
+        return InRange(self, other, False, None, False)
+
+    def __ge__(self, other: T | Expr[T]) -> InRange:
+        return InRange(self, other, True, None, False)
+
+    @overload
+    def __add__(self: _Scalar[datetime], other: timedelta | Expr[timedelta]) -> Add[datetime]: ...
+    @overload
+    def __add__(self: _Scalar[timedelta], other: datetime | Expr[datetime]) -> Add[datetime]: ...
+    @overload
+    def __add__(self: _Scalar[timedelta], other: timedelta | Expr[timedelta]) -> Add[timedelta]: ...
+
+    def __add__(self, other: object) -> Add[Any]:
+        return Add(self, other)
+
+    @overload
+    def __sub__(self: _Scalar[datetime], other: datetime | Expr[datetime]) -> Subtract[timedelta]: ...
+    @overload
+    def __sub__(self: _Scalar[datetime], other: timedelta | Expr[timedelta]) -> Subtract[datetime]: ...
+    @overload
+    def __sub__(self: _Scalar[timedelta], other: timedelta | Expr[timedelta]) -> Subtract[timedelta]: ...
+
+    def __sub__(self, other: object) -> Subtract[Any]:
+        return Subtract(self, other)
+
+
+@dataclass(frozen=True)
+class Column(_Scalar[T]):
+    table: type
     name: str
 
-    def __get__(self, inst: object | None, owner: type["Table"]) -> object:
+    @property
+    def value_type(self) -> object:
+        owner = getattr(self.table, "__table__", self.table)
+        localns = {**vars(owner), owner.__name__: owner}
+        return _native_type(get_type_hints(owner, localns=localns)[self.name])
+
+    @overload
+    def __get__(self, inst: None, owner: type) -> Column[T]: ...
+    @overload
+    def __get__(self, inst: Model | Table, owner: type) -> T: ...
+
+    def __get__(self, inst: object | None, owner: type) -> Column[T] | T:
         if inst is None:
             return self
         return inst.__dict__[self.name]
 
-    def __eq__(self, other: object) -> "Eq":  # type: ignore[override]
+    def __eq__(self, other: object) -> Eq:  # type: ignore[override]
         return Eq(self, other)
 
-    def __lt__(self, other: object) -> "InRange":  # type: ignore[override]
-        return InRange(self, None, False, other, False)
+    def follow(self, column: Column[U]) -> Follow[U]:
+        """Read a field from the row referenced by this column."""
+        return Follow(self, column)
 
-    def __le__(self, other: object) -> "InRange":  # type: ignore[override]
-        return InRange(self, None, False, other, True)
+    def eval(self, env: Dict[type[object], object]) -> T:  # pragma: no cover - trivial
+        return _read_field(env, env[self.table], self.name)
 
-    def __gt__(self, other: object) -> "InRange":  # type: ignore[override]
-        return InRange(self, other, False, None, False)
 
-    def __ge__(self, other: object) -> "InRange":  # type: ignore[override]
-        return InRange(self, other, True, None, False)
+class _ProposedEnv(dict[type[object], object]):
+    def __init__(self, proposed: Mapping[object, object]) -> None:
+        super().__init__()
+        self.proposed = proposed
 
-    def eval(self, env: Dict[type[object], object]) -> Any:  # pragma: no cover - trivial
-        row = env[self.table]
-        val = getattr(row, self.name)
-        if hasattr(val, "id") and type(val).__name__ == "Ref":
-            return val.id
-        return val
+
+def _read_field(env: Dict[type[object], object], row: object, name: str) -> Any:
+    if isinstance(env, _ProposedEnv):
+        row = env.proposed.get(row, row)
+    return getattr(row, name)
+
+
+@dataclass(frozen=True)
+class Follow(Expr[T | None]):
+    reference: Column
+    column: Column[T]
+
+    def __eq__(self, other: object) -> Eq:  # type: ignore[override]
+        return Eq(self, other)
+
+    def eval(self, env: Dict[type[object], object]) -> T | None:
+        row = self.reference.eval(env)
+        if row is None:
+            return None
+        return _read_field(env, row, self.column.name)
 
 
 @dataclass(frozen=True, init=False)
-class Tuple(Expr):
+class Tuple(Expr[tuple[object, ...]]):
     exprs: tuple[Expr, ...]
 
     def __init__(self, *exprs: Expr):
@@ -77,46 +178,78 @@ class Tuple(Expr):
         return tuple(expr.eval(env) for expr in self.exprs)
 
 
-def _value(val: object, env: Dict[type[object], object]) -> object:
+def _value(val: object, env: Dict[type[object], object]) -> Any:
     if isinstance(val, Expr):
         return val.eval(env)
-    if hasattr(val, "id") and type(val).__name__ == "Ref":
-        return val.id
     if isinstance(val, type) and val in env:
-        row = env[val]
-        schema = getattr(val, "__schema__", getattr(getattr(val, "__table__", None), "__schema__", None))
-        if schema is not None:
-            return schema._row_ids[row]
-        return row
+        return env[val]
     return val
 
 
-def _tables_in_expr(expr: Expr) -> Set[type["Table"]]:
+def _columns_in(value: object) -> Iterator[Column[Any]]:
+    if isinstance(value, Column):
+        yield value
+    elif isinstance(value, Expr):
+        if not is_dataclass(value):
+            raise TypeError(f"cannot inspect dependencies of {type(value).__name__}")
+        for item in fields(value):
+            yield from _columns_in(getattr(value, item.name))
+    elif isinstance(value, tuple):
+        for item in value:
+            yield from _columns_in(item)
+
+
+@dataclass(frozen=True, eq=False)
+class _Arithmetic(_Scalar[T]):
+    left: object
+    right: object
+    __hash__ = object.__hash__
+
+
+class Add(_Arithmetic[T]):
+    def eval(self, env: Dict[type[object], object]) -> T:
+        return _value(self.left, env) + _value(self.right, env)
+
+
+class Subtract(_Arithmetic[T]):
+    def eval(self, env: Dict[type[object], object]) -> T:
+        return _value(self.left, env) - _value(self.right, env)
+
+
+def _tables_in_expr(expr: object, *, allow_follow: bool = False) -> Set[type["Table"]]:
     if isinstance(expr, Column):
         return {expr.table}
+    if isinstance(expr, Follow):
+        if not allow_follow:
+            raise ValueError("indexes cannot follow row references")
+        return {expr.reference.table}
     if isinstance(expr, Tuple):
         tables: Set[type["Table"]] = set()
         for sub in expr.exprs:
-            tables |= _tables_in_expr(sub)
+            tables |= _tables_in_expr(sub, allow_follow=allow_follow)
         return tables
-    if isinstance(expr, Eq):
-        return _tables_in_expr(expr.left) | _tables_in_expr(expr.right)
+    if isinstance(expr, (Eq, _Arithmetic)):
+        return _tables_in_expr(expr.left, allow_follow=allow_follow) | _tables_in_expr(
+            expr.right, allow_follow=allow_follow
+        )
     if isinstance(expr, InRange):
-        tables = _tables_in_expr(expr.col)
+        tables = _tables_in_expr(expr.col, allow_follow=allow_follow)
         if isinstance(expr.lo, Expr):
-            tables |= _tables_in_expr(expr.lo)
+            tables |= _tables_in_expr(expr.lo, allow_follow=allow_follow)
         if isinstance(expr.hi, Expr):
-            tables |= _tables_in_expr(expr.hi)
+            tables |= _tables_in_expr(expr.hi, allow_follow=allow_follow)
         return tables
     if isinstance(expr, And) or isinstance(expr, Or):
-        return _tables_in_expr(expr.left) | _tables_in_expr(expr.right)
+        return _tables_in_expr(expr.left, allow_follow=allow_follow) | _tables_in_expr(
+            expr.right, allow_follow=allow_follow
+        )
     if isinstance(expr, Not):
-        return _tables_in_expr(expr.expr)
+        return _tables_in_expr(expr.expr, allow_follow=allow_follow)
     return set()
 
 
 @dataclass(frozen=True)
-class Eq(Expr):
+class Eq(Expr[bool]):
     left: object
     right: object
 
@@ -125,7 +258,7 @@ class Eq(Expr):
 
 
 @dataclass(frozen=True)
-class InRange(Expr):
+class InRange(Expr[bool]):
     col: Expr
     lo: object | None
     lo_inc: bool
@@ -158,26 +291,26 @@ class InRange(Expr):
 
 
 @dataclass(frozen=True)
-class And(Expr):
-    left: Expr
-    right: Expr
+class And(Expr[bool]):
+    left: Expr[bool]
+    right: Expr[bool]
 
     def eval(self, env: Dict[type[object], object]) -> bool:
         return self.left.eval(env) and self.right.eval(env)
 
 
 @dataclass(frozen=True)
-class Or(Expr):
-    left: Expr
-    right: Expr
+class Or(Expr[bool]):
+    left: Expr[bool]
+    right: Expr[bool]
 
     def eval(self, env: Dict[type[object], object]) -> bool:
         return self.left.eval(env) or self.right.eval(env)
 
 
 @dataclass(frozen=True)
-class Not(Expr):
-    expr: Expr
+class Not(Expr[bool]):
+    expr: Expr[bool]
 
     def eval(self, env: Dict[type[object], object]) -> bool:
         return not self.expr.eval(env)
@@ -185,7 +318,11 @@ class Not(Expr):
 
 __all__ = [
     "Expr",
+    "Mapped",
+    "Order",
     "Column",
+    "Add",
+    "Subtract",
     "Tuple",
     "_value",
     "_tables_in_expr",

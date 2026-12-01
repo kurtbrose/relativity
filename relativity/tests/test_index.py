@@ -38,14 +38,14 @@ def test_index_updates_and_queries():
     schema.add(a)
     schema.add(b)
     pred = Student.parent == "p1"
-    assert list(schema.all(Student).filter(pred)) == [a]
+    assert list(schema.all(Student).where(pred)) == [a]
 
     c = Student("c", "p1")
     schema.add(c)
-    assert set(schema.all(Student).filter(pred)) == {a, c}
+    assert set(schema.all(Student).where(pred)) == {a, c}
 
     schema.remove(a)
-    assert list(schema.all(Student).filter(pred)) == [c]
+    assert list(schema.all(Student).where(pred)) == [c]
 
 
 def test_query_planner_uses_index():
@@ -58,13 +58,13 @@ def test_query_planner_uses_index():
         schema.add(Student(n))
 
     expr = CountingExpr(Student.name == "a")
-    list(schema.all(Student).filter(expr))
+    list(schema.all(Student).where(expr))
     assert expr.count == 4
 
     schema.index(Student.name)
 
     expr2 = CountingExpr(Student.name == "a")
-    list(schema.all(Student).filter(expr2))
+    list(schema.all(Student).where(expr2))
     assert expr2.count == 0
 
 
@@ -97,11 +97,11 @@ def test_ordered_index_updates_and_queries():
 
     pred_gt = Student.score > 15
     pred_lt = Student.score < 25
-    assert list(schema.all(Student).filter(pred_gt)) == [b, c]
-    assert list(schema.all(Student).filter(pred_lt)) == [a, b]
+    assert list(schema.all(Student).where(pred_gt)) == [b, c]
+    assert list(schema.all(Student).where(pred_lt)) == [a, b]
 
     schema.remove(b)
-    assert list(schema.all(Student).filter(pred_gt)) == [c]
+    assert list(schema.all(Student).where(pred_gt)) == [c]
 
 
 def test_ordered_index_equality_queries():
@@ -120,7 +120,7 @@ def test_ordered_index_equality_queries():
         schema.add(s)
 
     expr = CountingExpr(Student.score == 10)
-    assert set(schema.all(Student).filter(expr)) == {a, c}
+    assert set(schema.all(Student).where(expr)) == {a, c}
     assert expr.count == 0
 
 
@@ -135,13 +135,13 @@ def test_range_query_planner_uses_index():
         schema.add(Student(str(i), i))
 
     expr = CountingRange(Student.score > 1)
-    list(schema.all(Student).filter(expr))
+    list(schema.all(Student).where(expr))
     assert expr.count == 4
 
     schema.ordered_index(Student.score)
 
     expr2 = CountingRange(Student.score > 1)
-    list(schema.all(Student).filter(expr2))
+    list(schema.all(Student).where(expr2))
     assert expr2.count == 0
 
 
@@ -163,7 +163,7 @@ def test_range_query_planner_merges_bounds():
 
     gt = CountingRange(Student.score > 0)
     lt = CountingRange(Student.score < 3)
-    assert list(schema.all(Student).filter(gt, lt)) == [b, c]
+    assert list(schema.all(Student).where(gt, lt)) == [b, c]
     assert gt.count == 0
     assert lt.count == 0
 
@@ -183,7 +183,7 @@ def test_composite_index_queries():
     schema.add(b)
 
     pred = Tuple(Student.first, Student.last) == ("a", "x")
-    assert list(schema.all(Student).filter(pred)) == [a]
+    assert list(schema.all(Student).where(pred)) == [a]
 
 
 def test_composite_ordered_index_range_queries():
@@ -202,7 +202,7 @@ def test_composite_ordered_index_range_queries():
         schema.add(s)
 
     pred = Tuple(Student.score, Student.name) >= (20, "b")
-    assert list(schema.all(Student).filter(pred)) == [b, c]
+    assert list(schema.all(Student).where(pred)) == [b, c]
 
 
 def test_order_by_uses_tiebreaker():
@@ -220,7 +220,7 @@ def test_order_by_uses_tiebreaker():
     for s in (a, b, c):
         schema.add(s)
 
-    assert list(schema.all(Student).order_by(Student.score)) == [c, a, b]
+    assert list(schema.all(Student).order_by(Student.score.asc())) == [c, a, b]
 
 
 def test_verify_and_rebuild_helpers():
@@ -268,7 +268,7 @@ def test_composite_index_planner_uses_multiple_eq():
 
     expr1 = CountingExpr(Student.first == "a")
     expr2 = CountingExpr(Student.last == "x")
-    assert list(schema.all(Student).filter(expr1, expr2)) == [a]
+    assert list(schema.all(Student).where(expr1, expr2)) == [a]
     assert expr1.count == 0
     assert expr2.count == 0
 
@@ -295,7 +295,7 @@ def test_equality_join_uses_index():
     schema.add(enr2)
 
     join_pred = CountingExpr(Enrollment.student == Student)
-    res = list(schema.all(Student, Enrollment).filter(join_pred))
+    res = list(schema.all(Student, Enrollment).where(join_pred))
     assert res == [(alice, enr1), (bob, enr2)]
     assert join_pred.count == 0
 
@@ -316,11 +316,11 @@ def test_partial_index_requires_predicate_for_planner():
         schema.add(s)
 
     expr = CountingExpr(Student.name == "a")
-    list(schema.all(Student).filter(expr))
+    list(schema.all(Student).where(expr))
     assert expr.count == 3
 
     expr2 = CountingExpr(Student.name == "a")
-    list(schema.all(Student).filter(expr2, Student.status == "OPEN"))
+    list(schema.all(Student).where(expr2, Student.status == "OPEN"))
     assert expr2.count == 0
 
 
@@ -348,10 +348,10 @@ def test_covering_predicate_uses_bool_index():
     schema.add(Student("CLOSED"))
 
     pred = CountingExpr(Student.status == "OPEN")
-    list(schema.all(Student).filter(pred))
+    list(schema.all(Student).where(pred))
     assert pred.count == 2
 
     schema.index(pred)
     pred.count = 0
-    list(schema.all(Student).filter(pred))
+    list(schema.all(Student).where(pred))
     assert pred.count == 0

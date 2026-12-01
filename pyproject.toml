@@ -20,6 +20,10 @@ classifiers = [
     "Programming Language :: Python :: Implementation :: PyPy",
 ]
 
+[project.optional-dependencies]
+ortools = ["ortools>=9.15,<10"]
+sqlalchemy = ["SQLAlchemy>=2,<3"]
+
 [project.urls]
 Homepage = "https://github.com/kurtbrose/relativity"
 Documentation = "https://relativity.readthedocs.io"
@@ -35,3 +39,6 @@ include = ["relativity", "relativity.*"]
 [tool.setuptools]
 include-package-data = true
 zip-safe = false
+
+[tool.setuptools.package-data]
+relativity = ["py.typed"]
